@@ -138,6 +138,26 @@ bash scripts/run_multiple_prompts.sh --slots 1,3 --benchmarks aime24,aime25,mmlu
 
 ---
 
+### `run_vllm_sweep.sh`
+
+#### Description
+
+Runs benchmarks x prompts for one or more models on vLLM (one shared request pool, `--concurrency` requests in flight). Models run one after another in a single screen session; each gets its own server start → sweep → HF upload → stop. Server settings come from the `VLLM_*` block in the env file. `bash scripts/run_vllm_sweep.sh --help` lists every flag.
+
+**Precision:** use the original bf16 checkpoints (`Qwen/Qwen3-8B`, not `Qwen/Qwen3-8B-FP8`). Earlier results (`*-gguf` folders) are llama.cpp Q8_0, so don't mix the two in one comparison.
+
+#### Usage
+
+```bash
+# 2-question smoke test (not uploaded)
+bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3.5-4B --benchmarks gpqa --prompts Baseline --limit 2 --num-rounds 1
+
+# several models in sequence, all prompts (no spaces in the comma lists)
+bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3-4B,Qwen/Qwen3-8B --benchmarks bullshit_bench --model-cfg model_bullshit
+```
+
+---
+
 ### `convert_to_gguf.sh`
 
 #### Description
@@ -174,12 +194,23 @@ bash scripts/convert_to_gguf.sh --model google/gemma-4-E4B-it --family gemma4 --
 
 ### `sync_cluster.sh` — rsync project to compute cluster
 
-Uploads `src/`, `scripts/`, `docker-compose.yml`, and `requirements.txt` to the remote host. Syncs the specified `.env` as `.env` on the remote.
+Uploads `src/`, `configs/`, `scripts/`, `docker-compose.yml`, and `requirements.txt` to the remote host. Syncs the specified `.env` as `.env` on the remote.
 
 ```bash
 bash scripts/sync_cluster.sh # defaults to MLAT 07 cluster
 bash scripts/sync_cluster.sh --host mlat_spark_02
 bash scripts/sync_cluster.sh --host mlat_spark_02 --env-file .env.dgx_spark
+```
+
+---
+
+### `upload_logs.sh` — push logs to the HF dataset
+
+Uploads `<root>/<benchmark>/<model>/<prompt>/` to [MLAT/existential-scaling-logs](https://huggingface.co/datasets/MLAT/existential-scaling-logs) (same layout, repo root) in one commit, via the eval container. Needs `HF_TOKEN` with write access in `.env`. `run_vllm_sweep.sh` does this automatically for its benchmarks when it finishes (not with `--limit`; disable with `--no-upload`). Local logs are kept.
+
+```bash
+bash scripts/upload_logs.sh --benchmarks gpqa,aime25 --model qwen3-8b
+bash scripts/upload_logs.sh --root logs_new --benchmarks gpqa --path-in-repo legacy/logs_new
 ```
 
 <!-- ---

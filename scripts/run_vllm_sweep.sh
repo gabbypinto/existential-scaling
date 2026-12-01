@@ -10,14 +10,17 @@
 # Usage:
 #   bash scripts/run_vllm_sweep.sh --benchmarks aime24,aime25,gpqa
 #   bash scripts/run_vllm_sweep.sh --benchmarks aime25 --prompts Baseline --limit 2 --num-rounds 1
+#   bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3.5-4B,Qwen/Qwen3.5-9B --benchmarks gpqa
 #
 # --benchmarks   comma-separated benchmarks under configs/benchmarks/   (required)
+# --models       comma-separated HF model ids, run one after another (default: VLLM_MODEL)
 # --prompts      comma-separated prompt keys       (default: every key in configs/prompts.yaml)
 # --model-cfg    model yaml stem under configs/ (default: model)
 # --concurrency  requests in flight                (default: VLLM_CONCURRENCY, else 32)
 # --limit        only the first N problems per benchmark
 # --num-rounds   override each benchmark's num_rounds
 # --overwrite    re-run benchmark/prompt pairs that already have a summary.json
+# --no-upload    don't upload logs to the HF dataset when done (skipped anyway with --limit)
 # --timeout      seconds to wait for vLLM to become healthy (default: 1800)
 # --env-file     env file with the VLLM_* settings  (default: .env)
 # --force        don't ask when llama.cpp containers are running
@@ -42,11 +45,13 @@ ORIG_ARGS=("$@")
 
 BENCHMARKS=""
 PROMPTS=""
+MODELS=""
 MODEL_CFG="model"
 CONCURRENCY=""
 LIMIT=""
 NUM_ROUNDS=""
 OVERWRITE=false
+UPLOAD=true
 TIMEOUT=1800
 ENV_FILE="$PROJECT_ROOT/.env"
 FORCE=false
@@ -57,17 +62,19 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --benchmarks)  BENCHMARKS="$2";  shift 2 ;;
     --prompts)     PROMPTS="$2";     shift 2 ;;
+    --models)      MODELS="$2";      shift 2 ;;
     --model-cfg)   MODEL_CFG="$2";   shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
     --limit)       LIMIT="$2";       shift 2 ;;
     --num-rounds)  NUM_ROUNDS="$2";  shift 2 ;;
     --overwrite)   OVERWRITE=true;   shift   ;;
+    --no-upload)   UPLOAD=false;     shift   ;;
     --timeout)     TIMEOUT="$2";     shift 2 ;;
     --env-file)    ENV_FILE="$2";    shift 2 ;;
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -79,7 +86,9 @@ done
 # value of KEY in the env file, without inline comments or whitespace
 _env_val() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/[[:space:]]#.*$//' | tr -d '[:space:]' || true; }
 
-VLLM_MODEL="$(_env_val VLLM_MODEL)"
+IFS=',' read -ra MODEL_LIST <<< "$MODELS"
+QUEUE=false; (( ${#MODEL_LIST[@]} > 1 )) && QUEUE=true
+VLLM_MODEL="${MODEL_LIST[0]:-$(_env_val VLLM_MODEL)}"
 VLLM_PORT="$(_env_val VLLM_PORT)";                   VLLM_PORT="${VLLM_PORT:-20100}"
 VLLM_GPU_LABEL="$(_env_val VLLM_GPU_LABEL)";         VLLM_GPU_LABEL="${VLLM_GPU_LABEL:-0}"
 VLLM_REASONING_PARSER="$(_env_val VLLM_REASONING_PARSER)"
@@ -89,7 +98,7 @@ ENV_EXTRA_ARGS="$(grep -E '^VLLM_EXTRA_ARGS=' "$ENV_FILE" 2>/dev/null | tail -1 
 CONCURRENCY="${CONCURRENCY:-$(_env_val VLLM_CONCURRENCY)}"
 CONCURRENCY="${CONCURRENCY:-32}"
 
-[[ -n "$VLLM_MODEL" ]] || { echo "ERROR: VLLM_MODEL is not set in $ENV_FILE"; exit 1; }
+[[ -n "$VLLM_MODEL" ]] || { echo "ERROR: VLLM_MODEL is not set in $ENV_FILE (or pass --models)"; exit 1; }
 
 # Reasoning parser: lets vLLM separate thinking from the answer and enforce thinking_token_budget
 if [[ "$VLLM_REASONING_PARSER" == "auto" ]]; then
@@ -114,14 +123,15 @@ EXTRA_ARGS="$ENV_EXTRA_ARGS${PARSER:+ --reasoning-parser $PARSER}"
 CONTAINER="${USER}_vllm_GPU_${VLLM_GPU_LABEL}"
 MODEL_SHORT="$(basename "$VLLM_MODEL" | tr '[:upper:]' '[:lower:]')"
 SCREEN_NAME="$(echo "$MODEL_SHORT" | tr '.-' '__')_vllm"
+$QUEUE && SCREEN_NAME="vllm_queue"
 
 # ---------- outer: pre-flight, then hand off to a screen session ----------
 if ! $INNER; then
   echo ""
   echo "============================================"
   echo "  vLLM sweep — $(date)"
-  echo "  Model       : $VLLM_MODEL"
-  echo "  Parser      : ${PARSER:-none}"
+  echo "  Model       : ${MODELS:-$VLLM_MODEL}"
+  $QUEUE || echo "  Parser      : ${PARSER:-none}"
   echo "  Benchmarks  : $BENCHMARKS"
   echo "  Prompts     : ${PROMPTS:-all}"
   echo "  Concurrency : $CONCURRENCY   (port $VLLM_PORT)"
@@ -142,7 +152,7 @@ if ! $INNER; then
   if ! $FOREGROUND; then
     command -v screen >/dev/null 2>&1 || { echo "ERROR: screen not found — install it or use --foreground"; exit 1; }
     mkdir -p "$PROJECT_ROOT/logs/vllm_sweep"
-    LOG_FILE="$PROJECT_ROOT/logs/vllm_sweep/${MODEL_SHORT}_$(date +%Y%m%d_%H%M%S).log"
+    LOG_FILE="$PROJECT_ROOT/logs/vllm_sweep/$($QUEUE && echo queue || echo "$MODEL_SHORT")_$(date +%Y%m%d_%H%M%S).log"
     if screen -ls 2>/dev/null | grep -qF ".$SCREEN_NAME"; then
       echo "ERROR: screen '$SCREEN_NAME' already exists (a sweep for this model is running?)."
       echo "       Attach: screen -r $SCREEN_NAME    or kill it: screen -S $SCREEN_NAME -X quit"
@@ -154,9 +164,38 @@ if ! $INNER; then
     echo "  Launched in screen '$SCREEN_NAME'"
     echo "    Attach:  screen -r $SCREEN_NAME     (detach: Ctrl-A D)"
     echo "    Log:     ${LOG_FILE#$PROJECT_ROOT/}"
-    echo "    Results: logs/<benchmark>/$MODEL_SHORT/<prompt>/"
+    echo "    Results: logs/<benchmark>/$($QUEUE && echo '<model>' || echo "$MODEL_SHORT")/<prompt>/"
     exit 0
   fi
+fi
+
+# ---------- queue: run this script once per model, one after another ----------
+if $QUEUE; then
+  CHILD_ARGS=(); skip=false
+  for a in "${ORIG_ARGS[@]}"; do
+    if $skip; then skip=false; continue; fi
+    case "$a" in
+      --models) skip=true ;;
+      --foreground|--_inner|--force) ;;
+      *) CHILD_ARGS+=("$a") ;;
+    esac
+  done
+  PASSED=(); FAILED=()
+  for i in "${!MODEL_LIST[@]}"; do
+    m="${MODEL_LIST[$i]}"
+    echo ""
+    echo "==================== [$((i + 1))/${#MODEL_LIST[@]}] $m ===================="
+    if bash "$SCRIPT_DIR/$(basename "$0")" "${CHILD_ARGS[@]}" --models "$m" --force --_inner; then
+      PASSED+=("$m")
+    else
+      FAILED+=("$m")
+    fi
+  done
+  echo ""
+  echo "Queue finished: ${#PASSED[@]} passed, ${#FAILED[@]} failed"
+  for m in "${FAILED[@]+"${FAILED[@]}"}"; do echo "  FAILED: $m"; done
+  [[ ${#FAILED[@]} -eq 0 ]]
+  exit
 fi
 
 # ---------- inner (or --foreground): start vLLM, run the sweep, stop vLLM ----------
@@ -175,6 +214,7 @@ if [[ -d "$HOME/.cache/huggingface" ]]; then
 fi
 
 echo "[1/3] Starting vLLM: $VLLM_MODEL"
+export VLLM_MODEL
 export VLLM_MAX_NUM_SEQS="$MAX_NUM_SEQS"
 export VLLM_EXTRA_ARGS="$EXTRA_ARGS"
 docker compose --env-file "$ENV_FILE" --profile vllm up -d --force-recreate vllm
@@ -204,6 +244,11 @@ SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks
 [[ -n "$NUM_ROUNDS" ]] && SWEEP_CMD+=" --num-rounds $NUM_ROUNDS"
 $OVERWRITE             && SWEEP_CMD+=" --overwrite"
 
+RUN_CMD="$SWEEP_CMD"
+if $UPLOAD && [[ -z "$LIMIT" ]]; then
+  RUN_CMD="$SWEEP_CMD; rc=\$?; python upload_logs.py --benchmarks $BENCHMARKS --model $MODEL_SHORT || echo 'WARNING: HF upload failed, logs are still local'; exit \$rc"
+fi
+
 echo "[3/3] Running sweep: $SWEEP_CMD"
 docker compose --env-file "$ENV_FILE" run --rm -T --no-deps \
   -e MODEL="$VLLM_MODEL" \
@@ -211,7 +256,7 @@ docker compose --env-file "$ENV_FILE" run --rm -T --no-deps \
   -e ENGINE=vllm \
   -e PYTHONUNBUFFERED=1 \
   eval \
-  bash -c "pip install -q -r /app/requirements.txt && $SWEEP_CMD"
+  bash -c "pip install -q -r /app/requirements.txt && $RUN_CMD"
 
 echo ""
 echo "Sweep finished. Results: logs/<benchmark>/$MODEL_SHORT/<prompt>/"
