@@ -12,6 +12,11 @@ thinking_budget: 15000
 enforce_thinking_budget: true
 max_output_tokens: 10000
 
+# The 2026-11 BullshitBench sweep ran on vLLM's own sampler with vLLM's default forced
+# "</think>"; these two lines keep re-runs identical to it.
+sampler_semantics: vllm
+forced_think_end: "</think>"
+
 thinking_temp: 0.0
 nonthinking_temp: 0.0
 top_p: 0.95

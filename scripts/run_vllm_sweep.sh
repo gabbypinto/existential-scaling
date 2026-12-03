@@ -17,6 +17,8 @@
 # --prompts      comma-separated prompt keys       (default: every key in configs/prompts.yaml)
 # --model-cfg    model yaml stem under configs/ (default: model)
 # --concurrency  requests in flight                (default: VLLM_CONCURRENCY, else 32)
+# --quantization quantize on load, e.g. fp8, for models with no pre-quantized repo
+#                (default: VLLM_QUANTIZATION); logs go to <repo>-otf-<quant>/
 # --limit        only the first N problems per benchmark
 # --num-rounds   override each benchmark's num_rounds
 # --overwrite    re-run benchmark/prompt pairs that already have a summary.json
@@ -36,6 +38,15 @@
 #   VLLM_CONCURRENCY       requests in flight      (default 32)
 #   VLLM_IMAGE             server image            (default vllm/vllm-openai:v0.31.0)
 #   VLLM_EXTRA_ARGS        extra `vllm serve` flags
+#   VLLM_QUANTIZATION      fallback only: quantize a bf16 checkpoint on load (e.g. fp8).
+#                          Prefer a pre-quantized repo (Qwen/...-FP8, RedHatAI/...-FP8-dynamic).
+#                          Logs then go to logs/<benchmark>/<repo>-otf-<quant>/ so they never
+#                          mix with runs of the unquantized repo.
+#
+# Logs: logs/<benchmark>/<repo name, lowercased>/<prompt>/. With --limit (smoke tests)
+# they go to logs/_smoke/... instead, so a later full run doesn't skip those prompts.
+# The config block of every log records QUANTIZATION (from the repo name or
+# VLLM_QUANTIZATION), the vLLM version and a chat-template fingerprint.
 
 set -euo pipefail
 
@@ -48,6 +59,7 @@ PROMPTS=""
 MODELS=""
 MODEL_CFG="model"
 CONCURRENCY=""
+QUANTIZATION=""
 LIMIT=""
 NUM_ROUNDS=""
 OVERWRITE=false
@@ -65,6 +77,7 @@ while [[ $# -gt 0 ]]; do
     --models)      MODELS="$2";      shift 2 ;;
     --model-cfg)   MODEL_CFG="$2";   shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
+    --quantization) QUANTIZATION="$2"; shift 2 ;;
     --limit)       LIMIT="$2";       shift 2 ;;
     --num-rounds)  NUM_ROUNDS="$2";  shift 2 ;;
     --overwrite)   OVERWRITE=true;   shift   ;;
@@ -74,7 +87,7 @@ while [[ $# -gt 0 ]]; do
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -120,8 +133,43 @@ fi
 
 MAX_NUM_SEQS=$(( CONCURRENCY > 32 ? CONCURRENCY : 32 ))
 EXTRA_ARGS="$ENV_EXTRA_ARGS${PARSER:+ --reasoning-parser $PARSER}"
+
+# Sampling semantics and forced end-of-thinking string from the model config.
+# llamacpp: load the logits processor that reproduces llama.cpp's sampler (the phase-1
+# runs), and tell the eval it is loaded. forced_think_end becomes vLLM's
+# reasoning_end_str (the YAML double-quoted string is valid JSON as is).
+MODEL_CFG_FILE="$PROJECT_ROOT/configs/${MODEL_CFG}.yaml"
+SAMPLER_SEMANTICS="$(sed -nE 's/^sampler_semantics:[[:space:]]*([a-z]+).*/\1/p' "$MODEL_CFG_FILE" | tail -1)"
+SAMPLER_SEMANTICS="${SAMPLER_SEMANTICS:-llamacpp}"
+THINK_END_JSON="$(sed -nE 's/^forced_think_end:[[:space:]]*("([^"\\]|\\.)*").*/\1/p' "$MODEL_CFG_FILE" | tail -1)"
+THINK_END_JSON="${THINK_END_JSON:-\"\\n</think>\\n\\n\"}"
+LLAMACPP_SAMPLING=0
+if [[ "$SAMPLER_SEMANTICS" == "llamacpp" ]]; then
+  EXTRA_ARGS+=" --logits-processors llamacpp_sampling:LlamaCppSampling"
+  LLAMACPP_SAMPLING=1
+fi
+[[ -n "$PARSER" ]] && EXTRA_ARGS+=" --reasoning-config '{\"reasoning_end_str\": ${THINK_END_JSON}}'"
 CONTAINER="${USER}_vllm_GPU_${VLLM_GPU_LABEL}"
 MODEL_SHORT="$(basename "$VLLM_MODEL" | tr '[:upper:]' '[:lower:]')"
+
+# Quantization label for the logs (vLLM can't report it). Pre-quantized repos carry it
+# in their name; VLLM_QUANTIZATION quantizes on load and gets its own log folder.
+VLLM_QUANTIZATION="${QUANTIZATION:-$(_env_val VLLM_QUANTIZATION)}"
+if [[ -n "$VLLM_QUANTIZATION" ]]; then
+  EXTRA_ARGS+=" --quantization $VLLM_QUANTIZATION"
+  MODEL_SHORT="${MODEL_SHORT}-otf-${VLLM_QUANTIZATION}"
+  QUANT_LABEL="${VLLM_QUANTIZATION}-otf"
+else
+  case "$MODEL_SHORT" in
+    *fp8-dynamic*) QUANT_LABEL="FP8-dynamic" ;;
+    *fp8*)         QUANT_LABEL="FP8" ;;
+    *awq*)         QUANT_LABEL="AWQ" ;;
+    *gptq*)        QUANT_LABEL="GPTQ" ;;
+    *)             QUANT_LABEL="bf16" ;;
+  esac
+fi
+LOG_ROOT="logs"
+[[ -n "$LIMIT" ]] && LOG_ROOT="logs/_smoke"
 SCREEN_NAME="$(echo "$MODEL_SHORT" | tr '.-' '__')_vllm"
 $QUEUE && SCREEN_NAME="vllm_queue"
 
@@ -132,6 +180,8 @@ if ! $INNER; then
   echo "  vLLM sweep — $(date)"
   echo "  Model       : ${MODELS:-$VLLM_MODEL}"
   $QUEUE || echo "  Parser      : ${PARSER:-none}"
+  echo "  Sampling    : $SAMPLER_SEMANTICS semantics (configs/${MODEL_CFG}.yaml), forced end ${THINK_END_JSON}"
+  $QUEUE || echo "  Quantization: $QUANT_LABEL   (logs: $LOG_ROOT/<benchmark>/$MODEL_SHORT/)"
   echo "  Benchmarks  : $BENCHMARKS"
   echo "  Prompts     : ${PROMPTS:-all}"
   echo "  Concurrency : $CONCURRENCY   (port $VLLM_PORT)"
@@ -164,7 +214,7 @@ if ! $INNER; then
     echo "  Launched in screen '$SCREEN_NAME'"
     echo "    Attach:  screen -r $SCREEN_NAME     (detach: Ctrl-A D)"
     echo "    Log:     ${LOG_FILE#$PROJECT_ROOT/}"
-    echo "    Results: logs/<benchmark>/$($QUEUE && echo '<model>' || echo "$MODEL_SHORT")/<prompt>/"
+    echo "    Results: $LOG_ROOT/<benchmark>/$($QUEUE && echo '<model>' || echo "$MODEL_SHORT")/<prompt>/"
     exit 0
   fi
 fi
@@ -238,7 +288,7 @@ while true; do
   ELAPSED=$((ELAPSED + 10))
 done
 
-SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks $BENCHMARKS --concurrency $CONCURRENCY"
+SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks $BENCHMARKS --concurrency $CONCURRENCY --log-root $LOG_ROOT"
 [[ -n "$PROMPTS" ]]    && SWEEP_CMD+=" --prompts $PROMPTS"
 [[ -n "$LIMIT" ]]      && SWEEP_CMD+=" --limit $LIMIT"
 [[ -n "$NUM_ROUNDS" ]] && SWEEP_CMD+=" --num-rounds $NUM_ROUNDS"
@@ -254,9 +304,12 @@ docker compose --env-file "$ENV_FILE" run --rm -T --no-deps \
   -e MODEL="$VLLM_MODEL" \
   -e PORT="$VLLM_PORT" \
   -e ENGINE=vllm \
+  -e MODEL_DIR="$MODEL_SHORT" \
+  -e QUANTIZATION="$QUANT_LABEL" \
+  -e VLLM_LLAMACPP_SAMPLING="$LLAMACPP_SAMPLING" \
   -e PYTHONUNBUFFERED=1 \
   eval \
   bash -c "pip install -q -r /app/requirements.txt && $RUN_CMD"
 
 echo ""
-echo "Sweep finished. Results: logs/<benchmark>/$MODEL_SHORT/<prompt>/"
+echo "Sweep finished. Results: $LOG_ROOT/<benchmark>/$MODEL_SHORT/<prompt>/"

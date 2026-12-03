@@ -2,6 +2,7 @@ import json
 import re
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 from datasets import load_dataset
@@ -35,6 +36,13 @@ def extract_code(response: str) -> str | None:
     return None
 
 
+# Model-written programs run on the host's shared memory. With a whole sweep's requests
+# in flight, at most this many run at once, each capped at 4 GiB of address space and
+# first in line for the OOM killer, so a runaway program can't take the machine down.
+_TEST_SLOTS = threading.BoundedSemaphore(4)
+_RUN = 'ulimit -v 4194304; echo 1000 > /proc/self/oom_score_adj; exec python "$1"'
+
+
 def run_against_tests(code: str, test_cases: list, timeout: int = 10) -> list[dict]:
     """test_cases: list of {"input": str, "output": str} dicts."""
     results = []
@@ -46,13 +54,14 @@ def run_against_tests(code: str, test_cases: list, timeout: int = 10) -> list[di
         for i, tc in enumerate(test_cases):
             inp, expected = tc["input"], tc["output"]
             try:
-                proc = subprocess.run(
-                    ["python", fname],
-                    input=inp,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
+                with _TEST_SLOTS:
+                    proc = subprocess.run(
+                        ["sh", "-c", _RUN, "lcb-test", fname],
+                        input=inp,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                    )
                 passed = proc.stdout.strip() == expected.strip()
                 results.append({
                     "test":   i,

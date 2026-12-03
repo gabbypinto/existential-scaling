@@ -1,0 +1,22 @@
+# configs/model.yaml for Gemma 4 (google/gemma-4-*). Identical settings; only the string
+# that closes a budget-cut thinking differs: Gemma 4 thinks inside
+# <|channel>thought ... \n<channel|> (its chat template), not <think> ... </think>.
+# Thinking is off by default in Gemma 4's template; enable_thinking: true turns it on.
+# Use with: bash scripts/run_vllm_sweep.sh --model-cfg model_gemma4 ...
+
+context_window: 32768
+
+enable_thinking: true
+thinking_budget: 15000
+enforce_thinking_budget: true
+max_output_tokens: 10000
+forced_think_end: "\n<channel|>"
+
+sampler_semantics: llamacpp
+thinking_temp: 0.6
+nonthinking_temp: 0.1
+top_p: 0.95
+top_k: 20
+min_p: 0.05
+presence_penalty: 1.5
+repetition_penalty: 1.0

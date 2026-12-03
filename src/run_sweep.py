@@ -17,6 +17,7 @@ Usage (from src/, normally via scripts/run_vllm_sweep.sh):
 """
 import argparse
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -111,6 +112,30 @@ def bench_config_path(name: str) -> Path:
     return p if p.suffix in (".yaml", ".yml") else CONFIG_DIR / "benchmarks" / f"{name}.yaml"
 
 
+# Settings that must be identical for every run stored under one model folder.
+FOLDER_KEYS = ("model", "engine", "quantization", "temperature", "top_p", "top_k", "min_p",
+               "presence_penalty", "thinking_budget", "enforce_thinking_budget",
+               "max_output_tokens", "context_window")
+
+
+def folder_conflicts(model_dir: Path, block: dict) -> list[str]:
+    """Round files already under model_dir whose config differs from this run's.
+
+    Stops two precisions or sampling setups from ending up in one folder (e.g. an
+    on-the-fly FP8 run writing next to an earlier bf16 run of the same repo).
+    """
+    conflicts = []
+    for rf in sorted(model_dir.glob("*/round-*_results.json")):
+        try:
+            old = json.loads(rf.read_text()).get("config", {})
+        except (OSError, ValueError):
+            continue
+        diff = [k for k in FOLDER_KEYS if old.get(k) != block.get(k)]
+        if diff:
+            conflicts.append(f"{rf}: " + ", ".join(f"{k} {old.get(k)!r} != {block.get(k)!r}" for k in diff))
+    return conflicts
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True, help="model config YAML")
@@ -126,7 +151,8 @@ def main():
 
     model_cfg = load_config(args.model)
     resolve_model_port(model_cfg)
-    model_short = model_cfg["model"].split("/")[-1].lower()
+    # log folder: the repo name, unless the launcher picked one (e.g. "<repo>-otf-fp8")
+    model_short = os.environ.get("MODEL_DIR") or model_cfg["model"].split("/")[-1].lower()
     engine = detect_engine(model_cfg)
 
     prompts = yaml.safe_load(Path(args.prompts_file).read_text())
@@ -158,6 +184,13 @@ def main():
         problems = benchmark.load_problems(base_cfg)
         if args.limit is not None:
             problems = problems[:args.limit]
+
+        conflicts = folder_conflicts(Path(args.log_root) / name / model_short,
+                                     make_config_block(base_cfg, sampling_temperature(base_cfg), 1, ""))
+        if conflicts:
+            raise SystemExit(
+                f"{Path(args.log_root) / name / model_short} already holds runs with other settings; "
+                "use another folder (MODEL_DIR) or move them away first:\n  " + "\n  ".join(conflicts[:10]))
 
         for key in todo:
             cfg = {**base_cfg, "system_prompt": prompts[key] or "", "prompt_key": key}

@@ -1,0 +1,21 @@
+# Model-card sampling on vLLM's own sampler, for a future fresh study (not for runs that
+# must match the phase-1 data; use configs/model.yaml for those).
+# temp 0.6, top_p 0.95, top_k 20, min_p 0, presence 0 is an officially recommended
+# thinking-mode setting for Qwen3, Qwen3.5/3.6 ("precise coding") and DeepSeek-R1.
+
+context_window: 32768
+
+enable_thinking: true
+thinking_budget: 15000
+enforce_thinking_budget: true
+max_output_tokens: 10000
+forced_think_end: "</think>"   # vLLM's default for the qwen3 / deepseek_r1 parsers
+
+sampler_semantics: vllm
+thinking_temp: 0.6
+nonthinking_temp: 0.1
+top_p: 0.95
+top_k: 20
+min_p: 0.0
+presence_penalty: 0.0
+repetition_penalty: 1.0

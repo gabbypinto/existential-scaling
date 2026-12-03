@@ -1,4 +1,5 @@
 """Shared infrastructure for all benchmark evals."""
+import hashlib
 import json
 import os
 import threading
@@ -17,13 +18,37 @@ except ImportError:
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 
-# llama.cpp's server default. The eval never sends min_p, so llama.cpp runs sample
-# with 0.05; vLLM requests send it explicitly so both engines sample the same way.
+# min_p when the model config sets none: llama.cpp's server default.
 LLAMACPP_DEFAULT_MIN_P = 0.05
+
+# How sampling parameters are interpreted (model config `sampler_semantics`):
+#   llamacpp  llama.cpp's default chain: penalties over the last 64 tokens (prompt
+#             included) -> top_k -> top_p -> min_p -> temperature. The phase-1 runs used
+#             it. On vLLM it needs the src/vllm_plugins/llamacpp_sampling.py processor,
+#             which scripts/run_vllm_sweep.sh loads (and then sets VLLM_LLAMACPP_SAMPLING=1).
+#   vllm      vLLM's own order: penalties over all output tokens -> temperature -> min_p
+#             -> top_k -> top_p. On llama.cpp, `samplers` reorders its chain to match.
+LLAMACPP_PENALTY_LAST_N = 64
+LLAMACPP_DEFAULT_CHAIN = "penalties,top_k,top_p,min_p,temperature"
+VLLM_CHAIN = "penalties,temperature,min_p,top_k,top_p"
+LLAMACPP_SAMPLERS_AS_VLLM = ["penalties", "temperature", "min_p", "top_k", "top_p"]
+
+# String that closes the thinking when the budget runs out. The phase-1 llama.cpp runs
+# appended "\n</think>\n\n"; vLLM forces whatever --reasoning-config reasoning_end_str
+# says (its default is the parser's bare "</think>"), and run_vllm_sweep.sh sets it
+# from the model config's forced_think_end.
+DEFAULT_FORCED_THINK_END = "\n</think>\n\n"
+
+# Fixed conversation whose rendered token ids fingerprint the chat template in use.
+_PROBE_MESSAGES = [
+    {"role": "system", "content": "Probe system prompt."},
+    {"role": "user", "content": "Probe question?"},
+]
 
 _print_lock = threading.Lock()
 _engine_cache: dict[int, str] = {}
 _engine_lock = threading.Lock()
+_server_info_cache: dict[tuple, dict] = {}
 
 
 def load_config(path: str) -> dict:
@@ -55,6 +80,102 @@ def detect_engine(cfg: dict) -> str:
                 pass
             _engine_cache[port] = engine
         return _engine_cache[port]
+
+
+def sampler_semantics(cfg: dict) -> str:
+    sem = cfg.get("sampler_semantics", "llamacpp")
+    if sem not in ("llamacpp", "vllm"):
+        raise ValueError(f"sampler_semantics must be 'llamacpp' or 'vllm', not {sem!r}")
+    return sem
+
+
+def forced_think_end(cfg: dict) -> str:
+    return cfg.get("forced_think_end", DEFAULT_FORCED_THINK_END)
+
+
+def sampling_params(cfg: dict, temperature: float, engine: str) -> dict:
+    """Sampling fields for one request. The same config samples the same way on both
+    engines (see sampler_semantics). repetition_penalty is never sent: neither engine
+    applied it in the phase-1 runs."""
+    values = {
+        "temperature": temperature,
+        "top_p": cfg.get("top_p", 1.0),
+        "top_k": cfg.get("top_k", 0),  # 0 = all tokens on both engines
+        "min_p": cfg.get("min_p", LLAMACPP_DEFAULT_MIN_P),
+        "presence_penalty": cfg.get("presence_penalty", 0.0),
+    }
+    sem = sampler_semantics(cfg)
+    if engine != "vllm":
+        if sem == "vllm":
+            values["samplers"] = LLAMACPP_SAMPLERS_AS_VLLM
+        return values
+    if sem == "vllm":
+        return values
+    # vLLM with llama.cpp semantics: the logits processor does penalties and truncation;
+    # vLLM's own versions are switched off (the processor rejects requests otherwise).
+    if os.environ.get("VLLM_LLAMACPP_SAMPLING") != "1":
+        raise RuntimeError(
+            "sampler_semantics: llamacpp on vLLM needs the llamacpp_sampling logits processor; "
+            "start the server with scripts/run_vllm_sweep.sh (it loads it and sets "
+            "VLLM_LLAMACPP_SAMPLING=1), or use a config with sampler_semantics: vllm")
+    return {
+        "temperature": temperature,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "vllm_xargs": {
+            "llamacpp_sampling": 1,
+            "lc_top_k": values["top_k"],
+            "lc_top_p": values["top_p"],
+            "lc_min_p": values["min_p"],
+            "lc_presence": values["presence_penalty"],
+            "lc_frequency": 0.0,
+            "lc_last_n": LLAMACPP_PENALTY_LAST_N,
+        },
+    }
+
+
+def sampler_chain(cfg: dict, engine: str) -> str:
+    """How the logged sampling values were applied (written to the config block)."""
+    if sampler_semantics(cfg) == "llamacpp":
+        return LLAMACPP_DEFAULT_CHAIN + (" (vllm plugin)" if engine == "vllm" else "")
+    return VLLM_CHAIN
+
+
+def chat_template_kwargs(cfg: dict) -> dict:
+    """Sent to both engines so the template never falls back to its own default:
+    unsloth's Qwen3.5 GGUF template turns thinking off when enable_thinking is unset."""
+    return {"enable_thinking": bool(cfg.get("enable_thinking", False))}
+
+
+def server_info(cfg: dict, engine: str) -> dict:
+    """engine_version and a fingerprint of the rendered chat template (best effort)."""
+    key = (cfg["port"], engine, json.dumps(chat_template_kwargs(cfg)))
+    if key in _server_info_cache:
+        return _server_info_cache[key]
+    base = f"http://localhost:{cfg['port']}"
+    info: dict = {"engine_version": None, "prompt_fingerprint": None}
+    try:
+        if engine == "vllm":
+            info["engine_version"] = "vllm " + requests.get(f"{base}/version", timeout=10).json().get("version", "?")
+            r = requests.post(f"{base}/tokenize", timeout=10, json={
+                "model": cfg["model"], "messages": _PROBE_MESSAGES, "add_generation_prompt": True,
+                "chat_template_kwargs": chat_template_kwargs(cfg)})
+            ids = r.json().get("tokens")
+        else:
+            props = requests.get(f"{base}/props", timeout=10).json()
+            info["engine_version"] = "llama.cpp " + str(props.get("build_info") or props.get("version") or "?")
+            prompt = requests.post(f"{base}/apply-template", timeout=10, json={
+                "messages": _PROBE_MESSAGES, "chat_template_kwargs": chat_template_kwargs(cfg)}).json()["prompt"]
+            ids = requests.post(f"{base}/tokenize", timeout=10,
+                                json={"content": prompt, "add_special": True, "parse_special": True}).json().get("tokens")
+        if ids:
+            info["prompt_fingerprint"] = hashlib.sha1(json.dumps(ids).encode()).hexdigest()[:12]
+    except Exception:
+        pass
+    _server_info_cache[key] = info
+    return info
 
 
 def budget_enforced(cfg: dict) -> bool:
@@ -108,36 +229,21 @@ def query(problem: str, cfg: dict, temperature: float, quiet: bool = False) -> t
     context_window = cfg.get("context_window", 32768)
 
     # Enforced budget, llama.cpp: phase 1 may only think for thinking_budget tokens;
-    # if it runs out, _force_answer() closes </think> and generates the answer with
-    # up to max_output_tokens. vLLM does the same server-side via thinking_token_budget.
+    # if it runs out, _force_answer() closes the thinking with forced_think_end and
+    # generates the answer with up to max_output_tokens. vLLM does the same in one
+    # request via thinking_token_budget (the server forces --reasoning-config's string).
     # Not enforced: one request shares the whole budget.
     enforce_budget = budget_enforced(cfg)
     two_phase = enforce_budget and engine != "vllm"
     max_tokens = thinking_budget if two_phase else thinking_budget + max_output_tokens
 
-    if engine == "vllm":
-        # Mirror what llama.cpp applies: its min_p default, and no repetition_penalty
-        # (llama.cpp only reads repeat_penalty, so the one we send has no effect there).
-        sampling = {
-            "temperature": temperature,
-            "top_p": cfg.get("top_p", 1.0),
-            "top_k": cfg.get("top_k", 0),
-            "presence_penalty": cfg.get("presence_penalty", 0.0),
-            "min_p": LLAMACPP_DEFAULT_MIN_P,
-        }
-    else:
-        sampling = {
-            "temperature": temperature,
-            "top_p": cfg.get("top_p", 1.0),
-            "top_k": cfg.get("top_k", 0),  # llama.cpp: 0 = disabled
-            "presence_penalty": cfg.get("presence_penalty", 0.0),
-            "repetition_penalty": cfg.get("repetition_penalty", 1.0),
-        }
+    sampling = sampling_params(cfg, temperature, engine)
     payload = {
         "model": cfg["model"],
         "messages": messages,
         "max_tokens": min(max_tokens, context_window),
         **sampling,
+        "chat_template_kwargs": chat_template_kwargs(cfg),
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -378,19 +484,20 @@ def _force_answer(
 ) -> tuple[str, dict]:
     """Phase 2 of an enforced thinking budget on llama.cpp: continue from a raw prompt.
 
-    Closes the thinking with a bare </think> (no injected instruction text) and
-    continues the answer, empty if the model was still thinking, with whatever
-    is left of max_output_tokens. Returns the extra answer text and the final
-    /completion chunk (timings, tokens_predicted, stop_type).
+    Closes the thinking with forced_think_end (phase-1 runs: "\\n</think>\\n\\n", no
+    injected instruction text) and continues the answer, empty if the model was still
+    thinking, with whatever is left of max_output_tokens. Returns the extra answer text
+    and the final /completion chunk (timings, tokens_predicted, stop_type).
     """
     port = cfg["port"]
-    r = requests.post(f"http://localhost:{port}/apply-template", json={"messages": messages}, timeout=30)
+    r = requests.post(f"http://localhost:{port}/apply-template", timeout=30,
+                      json={"messages": messages, "chat_template_kwargs": chat_template_kwargs(cfg)})
     r.raise_for_status()
     prompt = r.json()["prompt"]
     if not prompt.rstrip().endswith(THINK_OPEN):
         prompt += THINK_OPEN + "\n"
 
-    prompt += thinking + "\n" + THINK_CLOSE + "\n\n" + answer
+    prompt += thinking + forced_think_end(cfg) + answer
     n_predict = max_output_tokens - (count_tokens(answer, port) or 0)
     if n_predict <= 0:
         return "", {}
@@ -504,6 +611,7 @@ def sampling_temperature(cfg: dict) -> float:
 def make_config_block(cfg: dict, temperature: float, num_rounds: int, log_dir: str) -> dict:
     """The "config" block written to every round file and summary.json."""
     engine = detect_engine(cfg)
+    info = server_info(cfg, engine)
     return {
         "model":             cfg["model"],
         "port":              cfg["port"],
@@ -518,9 +626,17 @@ def make_config_block(cfg: dict, temperature: float, num_rounds: int, log_dir: s
         "max_output_tokens": cfg.get("max_output_tokens"),
         "top_p":             cfg.get("top_p"),
         "top_k":             cfg.get("top_k"),
-        "min_p":             LLAMACPP_DEFAULT_MIN_P,  # llama.cpp default; sent explicitly to vLLM
+        "min_p":             cfg.get("min_p", LLAMACPP_DEFAULT_MIN_P),  # sent to both engines
         "presence_penalty":  cfg.get("presence_penalty"),
         "repetition_penalty": cfg.get("repetition_penalty"),  # not applied by either engine
+        "sampler_semantics": sampler_semantics(cfg),
+        "samplers":          sampler_chain(cfg, engine),
+        "chat_template_kwargs": chat_template_kwargs(cfg),
+        "forced_think_end":  forced_think_end(cfg) if budget_enforced(cfg) else None,
+        # not readable from the server; run_vllm_sweep.sh sets QUANTIZATION
+        "quantization":      os.environ.get("QUANTIZATION") or cfg.get("quantization"),
+        "engine_version":    info["engine_version"],
+        "prompt_fingerprint": info["prompt_fingerprint"],
         "num_rounds":        num_rounds,
         "log_dir":           log_dir,
         "pre_prompt":        cfg.get("pre_prompt", "").strip(),
@@ -612,7 +728,7 @@ def run_eval(benchmark, cfg: dict) -> None:
 
     benchmark_name = cfg.get("benchmark", "eval")
     model_name = cfg["model"]
-    model_short = model_name.split("/")[-1].lower()
+    model_short = os.environ.get("MODEL_DIR") or model_name.split("/")[-1].lower()
 
     log_dir = cfg.get("log_dir") or f"logs/{benchmark_name}/{model_short}"
     log_path = Path(log_dir)

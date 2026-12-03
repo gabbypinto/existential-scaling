@@ -4,17 +4,25 @@ context_window: 32768
 
 enable_thinking: true
 thinking_budget: 15000
-# true: stop thinking at thinking_budget, force </think>, then answer with up to
+# true: stop thinking at thinking_budget, force forced_think_end, then answer with up to
 # max_output_tokens. false: one request with max_tokens = thinking_budget + max_output_tokens.
 enforce_thinking_budget: true
 max_output_tokens: 10000
+# What closes the thinking when the budget runs out (phase-1 llama.cpp runs used this).
+# On vLLM, scripts/run_vllm_sweep.sh passes it as --reasoning-config reasoning_end_str.
+forced_think_end: "\n</think>\n\n"
 
+# Sampling: the phase-1 settings, so new runs stay comparable with the kept phase-1 data.
+# sampler_semantics llamacpp = llama.cpp's default chain (penalties over the last 64
+# tokens incl. the prompt -> top_k -> top_p -> min_p -> temperature). On vLLM this uses
+# the src/vllm_plugins/llamacpp_sampling.py processor, which run_vllm_sweep.sh loads.
+sampler_semantics: llamacpp
 thinking_temp: 0.6
 nonthinking_temp: 0.1
 top_p: 0.95
 top_k: 20
+min_p: 0.05            # llama.cpp's default; phase-1 runs did not set it explicitly
 presence_penalty: 1.5
-repetition_penalty: 1.0
-
+repetition_penalty: 1.0  # not applied by either engine; kept for the record
 
 # temp 0.0 for math 

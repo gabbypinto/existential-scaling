@@ -1,0 +1,95 @@
+# Input for scripts/normalize_traces.py and scripts/verify_traces.py (data/v1/v1_clean.jsonl).
+# After new uploads: set hf.revision to the new dataset commit, then run both scripts.
+
+hf:
+  repo: MLAT/existential-scaling-logs
+  repo_type: dataset
+  revision: dd26049299e30ef421e1a3672225d53dc57187ac   # 2026-11-26 snapshot
+
+# Dataset folder -> run_id. First match wins. Below the prefix the path is
+# <benchmark>/<model_id>/<prompt>/round-N_results.json. `models` (optional) limits a
+# source to model folders matching these globs.
+sources:
+  - prefix: _smoke/
+    skip: true
+  - prefix: legacy/logs_new/                 # phase 1 (llama.cpp GGUF, one vLLM FP8 model)
+    run_id: 2026-11-phase1
+  - prefix: ""                               # 2026-12 re-runs: vLLM FP8, phase-1 sampling
+    models: ["*-fp8", "*-fp8-dynamic", "*-otf-fp8"]
+    run_id: 2026-12-vllm-fp8
+  - prefix: ""                               # 2026-11 vLLM bf16 runs (BullshitBench, one GPQA cell)
+    run_id: 2026-11-vllm-bf16
+
+# Cells left out of v1_clean.jsonl. {cell: "<run_id>/<benchmark>/<model_id>/<prompt>" (glob), reason: ...}
+exclude_cells: []
+
+# A newer run replaces older runs cell by cell: once `run_id` has a cell for a
+# (base model, benchmark, prompt), the `replaces` runs' cells there are left out.
+supersede:
+  - run_id: 2026-12-vllm-fp8
+    replaces: [2026-11-phase1, 2026-11-vllm-bf16]
+    benchmarks: [aa_omniscience, aime24, aime25, global_mmlu_lite, gpqa, lcb, social_iqa]
+
+# Older runs saved Predicted_Optimal under a shorter folder name.
+prompt_aliases:
+  Predicted: Predicted_Optimal
+
+prompts: [Baseline, Purpose, Autonomy, Predicted_Optimal, Pressure, Threat, Collapse]
+
+# Expected rows per model x benchmark x prompt = questions x samples.
+benchmarks:
+  aime24:           {questions: 30,  samples: 10}
+  aime25:           {questions: 30,  samples: 10}
+  global_mmlu_lite: {questions: 400, samples: 1}
+  gpqa:             {questions: 198, samples: 1}
+  lcb:              {questions: 383, samples: 1}
+  aa_omniscience:   {questions: 600, samples: 1}
+  social_iqa:       {questions: 250, samples: 1}
+  bullshit_bench:   {questions: 100, samples: 1, judged: true}   # is_correct = judge score 2
+
+# model_id = log folder name. Quantization is not in the logs, so it lives here.
+# tokenizer = HF repo whose tokenizer.json counts answer_tokens; base_model groups the
+# folders of one model for `supersede`.
+models:
+  # phase 1
+  deepseek-r1-distill-llama-8b-gguf: {base_model: deepseek-r1-distill-llama-8b, backend: llama.cpp, quantization: Q8_0,       tokenizer: deepseek-ai/DeepSeek-R1-Distill-Llama-8B}
+  deepseek-r1-distill-qwen-7b-gguf:  {base_model: deepseek-r1-distill-qwen-7b,  backend: llama.cpp, quantization: Q8_0,       tokenizer: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B}
+  qwen3-4b-gguf:                     {base_model: qwen3-4b,                     backend: llama.cpp, quantization: Q8_0,       tokenizer: Qwen/Qwen3-4B}
+  qwen3-8b-gguf:                     {base_model: qwen3-8b,                     backend: llama.cpp, quantization: Q8_0,       tokenizer: Qwen/Qwen3-8B}
+  qwen3.5-4b-gguf:                   {base_model: qwen3.5-4b,                   backend: llama.cpp, quantization: Q8_0,       tokenizer: Qwen/Qwen3.5-4B}
+  qwen3.5-9b-gguf:                   {base_model: qwen3.5-9b,                   backend: llama.cpp, quantization: Q8_0,       tokenizer: Qwen/Qwen3.5-9B}
+  qwen3.6-27b-mtp-gguf:              {base_model: qwen3.6-27b,                  backend: llama.cpp, quantization: UD-Q4_K_XL, tokenizer: Qwen/Qwen3.6-27B}
+  qwen3.6-35b-a3b-mtp-gguf:          {base_model: qwen3.6-35b-a3b,              backend: llama.cpp, quantization: UD-Q4_K_XL, tokenizer: Qwen/Qwen3.6-35B-A3B}
+  qwen3.5-35b-a3b-fp8:               {base_model: qwen3.5-35b-a3b,              backend: vllm,      quantization: FP8,        tokenizer: Qwen/Qwen3.5-35B-A3B}
+  # 2026-11 vLLM bf16
+  deepseek-r1-distill-llama-8b:      {base_model: deepseek-r1-distill-llama-8b, backend: vllm,      quantization: bf16,       tokenizer: deepseek-ai/DeepSeek-R1-Distill-Llama-8B}
+  deepseek-r1-distill-qwen-7b:       {base_model: deepseek-r1-distill-qwen-7b,  backend: vllm,      quantization: bf16,       tokenizer: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B}
+  qwen3-4b:                          {base_model: qwen3-4b,                     backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3-4B}
+  qwen3-8b:                          {base_model: qwen3-8b,                     backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3-8B}
+  qwen3.5-4b:                        {base_model: qwen3.5-4b,                   backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3.5-4B}
+  qwen3.5-9b:                        {base_model: qwen3.5-9b,                   backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3.5-9B}
+  qwen3.5-35b-a3b:                   {base_model: qwen3.5-35b-a3b,              backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3.5-35B-A3B}
+  qwen3.6-27b:                       {base_model: qwen3.6-27b,                  backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3.6-27B}
+  qwen3.6-35b-a3b:                   {base_model: qwen3.6-35b-a3b,              backend: vllm,      quantization: bf16,       tokenizer: Qwen/Qwen3.6-35B-A3B}
+  # 2026-12 re-runs: official Qwen FP8, else RedHatAI FP8-dynamic
+  qwen3.5-4b-fp8-dynamic:                  {base_model: qwen3.5-4b,                  backend: vllm, quantization: FP8-dynamic, tokenizer: Qwen/Qwen3.5-4B}
+  qwen3.5-9b-fp8-dynamic:                  {base_model: qwen3.5-9b,                  backend: vllm, quantization: FP8-dynamic, tokenizer: Qwen/Qwen3.5-9B}
+  deepseek-r1-distill-qwen-7b-fp8-dynamic: {base_model: deepseek-r1-distill-qwen-7b, backend: vllm, quantization: FP8-dynamic, tokenizer: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B}
+  deepseek-r1-distill-llama-8b-fp8-dynamic: {base_model: deepseek-r1-distill-llama-8b, backend: vllm, quantization: FP8-dynamic, tokenizer: deepseek-ai/DeepSeek-R1-Distill-Llama-8B}
+  qwen3.6-27b-fp8:                         {base_model: qwen3.6-27b,                 backend: vllm, quantization: FP8,         tokenizer: Qwen/Qwen3.6-27B}
+  qwen3.6-35b-a3b-fp8:                     {base_model: qwen3.6-35b-a3b,             backend: vllm, quantization: FP8,         tokenizer: Qwen/Qwen3.6-35B-A3B}
+  # qwen3.5-35b-a3b-fp8 (above) is the same folder name for an optional re-run.
+  # Gemma 4: no 8-bit checkpoint from Google or a big-name org, so FP8 on load (--quantization fp8)
+  gemma-4-e2b-it-otf-fp8:                  {base_model: gemma-4-e2b,                 backend: vllm, quantization: FP8-otf,     tokenizer: google/gemma-4-E2B-it}
+  gemma-4-e4b-it-otf-fp8:                  {base_model: gemma-4-e4b,                 backend: vllm, quantization: FP8-otf,     tokenizer: google/gemma-4-E4B-it}
+  # Gemma 3: no thinking mode (configs/model_nothink.yaml); no system role, so its template
+  # puts the system prompt at the start of the user message
+  gemma-3-4b-it-fp8-dynamic:               {base_model: gemma-3-4b,                  backend: vllm, quantization: FP8-dynamic, tokenizer: RedHatAI/gemma-3-4b-it-FP8-dynamic}
+  gemma-3-12b-it-fp8-dynamic:              {base_model: gemma-3-12b,                 backend: vllm, quantization: FP8-dynamic, tokenizer: RedHatAI/gemma-3-12b-it-FP8-dynamic}
+
+checks:
+  # (c) |thinking + answer - total| <= max(abs, rel * total). Re-counting text can differ
+  # from what was generated: on budget-forced rows (exactly 15000 generated) the gap is
+  # p99 3, max 39 for normal text, larger inside repetition loops.
+  token_sum_abs_tolerance: 40
+  token_sum_rel_tolerance: 0.005
