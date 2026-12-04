@@ -9,13 +9,20 @@ sequence, prompt included. vLLM instead applies temperature before min_p/top_k/t
 and penalises every output token. With this processor a vLLM run reproduces the
 llama.cpp distribution, so re-runs on vLLM stay comparable with the kept llama.cpp data.
 
-How (vLLM v0.31, model runner V2, vllm/v1/worker/gpu/sample/sampler.py): custom
-processors run on the raw logits after vLLM's own bias/penalty/bad-words stages and
-before thinking-budget forcing, temperature, min_p and top-k/top-p. This processor
-applies llama.cpp's penalties and masks every token outside llama.cpp's top_k/top_p/min_p
-set to -inf; vLLM then divides by the temperature and samples. The request must switch
-vLLM's own truncation and penalties off (top_k 0, top_p 1, min_p 0, presence/frequency 0),
-which validate_params enforces. Budget forcing runs afterwards, so forced tokens still win.
+How: custom processors run on the raw logits before temperature, min_p and top-k/top-p.
+This processor applies llama.cpp's penalties and masks every token outside llama.cpp's
+top_k/top_p/min_p set to -inf; vLLM then divides by the temperature and samples. The
+request must switch vLLM's own truncation and penalties off (top_k 0, top_p 1, min_p 0,
+presence/frequency 0), which validate_params enforces. On model runner V2, thinking-budget
+forcing runs after this processor, so forced tokens still win; on V1 builds, check that
+with a small-budget request (see the V100 smoke test).
+
+Two vLLM interfaces, one per engine build; LlamaCppSampling is whichever one the
+installed vLLM has:
+- model runner V2 (vLLM v0.31, the DGX Sparks): LlamaCppSamplingMRv2, which reads the
+  token history from the runner's GPU token table.
+- V1 (older builds such as 1Cat-vLLM on the V100s): LlamaCppSamplingV1, which keeps each
+  request's prompt ids and live output-id list from the batch updates.
 
 Load:     vllm serve ... --logits-processors llamacpp_sampling:LlamaCppSampling
           (this folder on PYTHONPATH; docker-compose mounts it at /vllm_plugins)
@@ -25,18 +32,31 @@ Request:  "vllm_xargs": {"llamacpp_sampling": 1, "lc_top_k": 20, "lc_top_p": 0.9
 """
 from __future__ import annotations
 
+import enum
+import logging
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
-try:  # vLLM is only present inside the server container
-    from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
-except ImportError:  # unit tests use the functions below without vLLM
-    LogitsProcessor = object
+# vLLM is only present inside the server container; unit tests run without it.
+try:
+    from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor as MRv2LogitsProcessor
+except ImportError:
+    MRv2LogitsProcessor = None
+try:
+    from vllm.v1.sample.logits_processor.interface import LogitsProcessor as V1LogitsProcessor
+    from vllm.v1.sample.logits_processor.interface import MoveDirectionality
+except ImportError:
+    V1LogitsProcessor = None
+
+    class MoveDirectionality(enum.Enum):   # same names as vLLM's
+        UNIDIRECTIONAL = enum.auto()
+        SWAP = enum.auto()
 
 XARG_SWITCH = "llamacpp_sampling"
 NEG_INF = float("-inf")
+logger = logging.getLogger("vllm.llamacpp_sampling")
 
 
 @dataclass(frozen=True)
@@ -100,30 +120,34 @@ def llamacpp_filter(logits: torch.Tensor, windows, valid, top_k: torch.Tensor, t
     return res.scatter_(1, idx, vals.masked_fill(~keep, NEG_INF))
 
 
-class LlamaCppSampling(LogitsProcessor):
-    """Per-request llama.cpp sampling for requests whose vllm_xargs set llamacpp_sampling."""
+def validate_request(sampling_params) -> None:
+    xargs = sampling_params.extra_args or {}
+    if not xargs.get(XARG_SWITCH):
+        return
+    LlamaCppParams.from_xargs(xargs)
+    clashes = {
+        "top_k": sampling_params.top_k not in (0, -1),
+        "top_p": sampling_params.top_p != 1.0,
+        "min_p": sampling_params.min_p != 0.0,
+        "presence_penalty": sampling_params.presence_penalty != 0.0,
+        "frequency_penalty": sampling_params.frequency_penalty != 0.0,
+        "repetition_penalty": sampling_params.repetition_penalty != 1.0,
+    }
+    bad = [k for k, v in clashes.items() if v]
+    if bad:
+        raise ValueError(f"{XARG_SWITCH}: turn off vLLM's own {', '.join(bad)} "
+                         "(the processor applies llama.cpp's versions)")
+
+
+class LlamaCppSamplingMRv2(MRv2LogitsProcessor or object):
+    """Model runner V2 interface (vLLM v0.31)."""
 
     # rows of self.params: top_k (resolved to 1..vocab), top_p, min_p, presence, frequency, last_n
     TOP_K, TOP_P, MIN_P, PRESENCE, FREQUENCY, LAST_N = range(6)
 
     @classmethod
     def validate_params(cls, sampling_params) -> None:
-        xargs = sampling_params.extra_args or {}
-        if not xargs.get(XARG_SWITCH):
-            return
-        LlamaCppParams.from_xargs(xargs)
-        clashes = {
-            "top_k": sampling_params.top_k not in (0, -1),
-            "top_p": sampling_params.top_p != 1.0,
-            "min_p": sampling_params.min_p != 0.0,
-            "presence_penalty": sampling_params.presence_penalty != 0.0,
-            "frequency_penalty": sampling_params.frequency_penalty != 0.0,
-            "repetition_penalty": sampling_params.repetition_penalty != 1.0,
-        }
-        bad = [k for k, v in clashes.items() if v]
-        if bad:
-            raise ValueError(f"{XARG_SWITCH}: turn off vLLM's own {', '.join(bad)} "
-                             "(the processor applies llama.cpp's versions)")
+        validate_request(sampling_params)
 
     def __init__(self, vllm_config, req_states):
         self.req_states = req_states
@@ -171,3 +195,85 @@ class LlamaCppSampling(LogitsProcessor):
                               prm[self.MIN_P], prm[self.PRESENCE], prm[self.FREQUENCY], kmax)
         logits.copy_(torch.where(self.active_gpu[slots][:, None], new, logits))
         return logits
+
+
+class LlamaCppSamplingV1(V1LogitsProcessor or object):
+    """V1 interface (older vLLM builds, e.g. 1Cat-vLLM). Rows are persistent-batch indices;
+    each active row keeps its params, prompt ids and the request's live output-id list."""
+
+    @classmethod
+    def validate_params(cls, sampling_params) -> None:
+        validate_request(sampling_params)
+
+    def __init__(self, vllm_config, device, is_pin_memory=False):
+        self.device = device
+        self.rows: dict[int, tuple[LlamaCppParams, list, list]] = {}
+        self._warned = False
+
+    def is_argmax_invariant(self) -> bool:
+        return False          # penalties can change the argmax
+
+    def update_state(self, batch_update) -> None:
+        """Apply removed, then added, then moved, the order vLLM documents."""
+        if not batch_update:
+            return
+        for i in batch_update.removed:
+            self.rows.pop(i, None)
+        for index, params, *ids in batch_update.added:
+            prompt, output = (None, ids[0]) if len(ids) == 1 else ids   # older builds: no prompt ids
+            xargs = params.extra_args or {}
+            if xargs.get(XARG_SWITCH):
+                self.rows[index] = (LlamaCppParams.from_xargs(xargs), prompt or [], output)
+            else:
+                self.rows.pop(index, None)
+        for a, b, direction in batch_update.moved:
+            ra, rb = self.rows.pop(a, None), self.rows.pop(b, None)
+            if ra is not None:
+                self.rows[b] = ra
+            if rb is not None and getattr(direction, "name", direction) == "SWAP":
+                self.rows[a] = rb
+
+    def _window(self, p: LlamaCppParams, prompt: list, output: list) -> list:
+        """The last last_n tokens of prompt + output (the newest token included)."""
+        tail = list(output[-p.last_n:]) if p.last_n else []
+        if len(tail) < p.last_n and prompt:
+            tail = list(prompt[-(p.last_n - len(tail)):]) + tail
+        return tail
+
+    def apply(self, logits: torch.Tensor) -> torch.Tensor:
+        rows = sorted(i for i in self.rows if i < logits.shape[0])
+        if not rows:
+            return logits
+        vocab = logits.shape[1]
+        ps = [self.rows[i][0] for i in rows]
+        ks = [vocab if p.top_k <= 0 else min(p.top_k, vocab) for p in ps]
+        n_max = max(p.last_n for p in ps)
+        windows = valid = None
+        if n_max > 0 and any(p.presence or p.frequency for p in ps):
+            ids = np.zeros((len(rows), n_max), dtype=np.int64)
+            ok = np.zeros((len(rows), n_max), dtype=bool)
+            for r, i in enumerate(rows):
+                p, prompt, output = self.rows[i]
+                w = np.asarray(self._window(p, prompt, output), dtype=np.int64)
+                good = (w >= 0) & (w < vocab)
+                if not good.all() and not self._warned:
+                    self._warned = True   # e.g. async scheduling's placeholder for the in-flight token
+                    logger.warning("llamacpp_sampling: penalty window held %d invalid token ids "
+                                   "(placeholders?); they were skipped", int((~good).sum()))
+                ids[r, :len(w)] = np.where(good, w, 0)
+                ok[r, :len(w)] = good
+            windows = torch.from_numpy(ids).to(logits.device)
+            valid = torch.from_numpy(ok).to(logits.device)
+        prm = torch.tensor([[p.top_p, p.min_p, p.presence, p.frequency] for p in ps],
+                           dtype=torch.float32).T.to(logits.device)
+        idx = torch.tensor(rows, device=logits.device)
+        logits[idx] = llamacpp_filter(logits[idx], windows, valid, torch.tensor(ks, device=logits.device),
+                                      prm[0], prm[1], prm[2], prm[3], max(ks)).to(logits.dtype)
+        return logits
+
+
+# The class vllm serve loads (--logits-processors llamacpp_sampling:LlamaCppSampling): the
+# interface the installed vLLM has, preferring model runner V2. Without vLLM (unit tests)
+# it is the MRv2 class; tests use LlamaCppSamplingV1 by name.
+LlamaCppSampling = LlamaCppSamplingV1 if (MRv2LogitsProcessor is None and V1LogitsProcessor is not None) \
+    else LlamaCppSamplingMRv2

@@ -42,6 +42,8 @@
 #                          Prefer a pre-quantized repo (Qwen/...-FP8, RedHatAI/...-FP8-dynamic).
 #                          Logs then go to logs/<benchmark>/<repo>-otf-<quant>/ so they never
 #                          mix with runs of the unquantized repo.
+#   VLLM_LOG_SUFFIX        appended to the log folder, e.g. -v100 for runs on other hardware
+#                          (its own folder, so its own run_id in configs/v1_manifest.yaml)
 #
 # Logs: logs/<benchmark>/<repo name, lowercased>/<prompt>/. With --limit (smoke tests)
 # they go to logs/_smoke/... instead, so a later full run doesn't skip those prompts.
@@ -87,7 +89,7 @@ while [[ $# -gt 0 ]]; do
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -168,6 +170,7 @@ else
     *)             QUANT_LABEL="bf16" ;;
   esac
 fi
+MODEL_SHORT="${MODEL_SHORT}$(_env_val VLLM_LOG_SUFFIX)"
 LOG_ROOT="logs"
 [[ -n "$LIMIT" ]] && LOG_ROOT="logs/_smoke"
 SCREEN_NAME="$(echo "$MODEL_SHORT" | tr '.-' '__')_vllm"

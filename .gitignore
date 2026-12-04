@@ -211,6 +211,7 @@ Shell_CopyPaste.sh
 logs
 logs_new
 .env.dgx_spark
+.env.v100*
 models
 metrics_summary.json
 plots/*

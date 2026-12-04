@@ -135,5 +135,70 @@ class TestLlamaCppSampling(unittest.TestCase):
         self.assertTrue(torch.equal(logits, before))
 
 
+def batch_update(added=(), removed=(), moved=()):
+    return SimpleNamespace(batch_size=0, added=list(added), removed=list(removed), moved=list(moved))
+
+
+@unittest.skipIf(torch is None, "torch not installed")
+class TestLlamaCppSamplingV1(unittest.TestCase):
+    """The V1-interface adapter (1Cat-vLLM on the V100s): same distribution, with the
+    history taken from each request's prompt ids and live output-id list."""
+
+    def check_rows(self, proc, reqs, n_rows, vocab=400, temp=0.6, seed=0):
+        """reqs: batch row -> (params or None, prompt, output). Rows without params are untouched."""
+        logits = np.random.default_rng(seed).normal(0, 3, size=(n_rows, vocab))
+        t = torch.tensor(logits, dtype=torch.float32)
+        proc.apply(t)
+        got = torch.softmax(t / temp, dim=-1).double().numpy()
+        for row in range(n_rows):
+            p, prompt, output = reqs.get(row, (None, [], []))
+            if p is None:
+                np.testing.assert_allclose(t[row].numpy(), logits[row].astype(np.float32))
+                continue
+            window = (list(prompt) + list(output))[-p.last_n:] if p.last_n else []
+            want = reference_probs(logits[row], p.top_k, p.top_p, p.min_p, p.presence, p.frequency, window, temp)
+            np.testing.assert_allclose(got[row], want, atol=1e-5, err_msg=f"row {row} {p}")
+
+    def test_matches_llamacpp_chain_and_follows_batch_updates(self):
+        rng = np.random.default_rng(1)
+        P = [ls.LlamaCppParams(*c) for c in TestLlamaCppSampling.CASES]
+        reqs = {r: (P[r % 4], list(rng.integers(0, 30, int(rng.integers(1, 120)))),
+                    list(rng.integers(0, 30, int(rng.integers(0, 120))))) for r in range(3)}
+        proc = ls.LlamaCppSamplingV1(None, torch.device("cpu"), False)
+        plain = SimpleNamespace(extra_args=None)
+        proc.update_state(batch_update(
+            added=[(r, SimpleNamespace(extra_args=xargs(p)), prompt, out) for r, (p, prompt, out) in reqs.items()]
+                  + [(3, plain, [1, 2], [])]))
+        self.check_rows(proc, reqs, 4)
+
+        reqs[1][2].extend([5, 5, 5])                     # output list is live: new tokens count
+        self.check_rows(proc, reqs, 4, seed=1)
+
+        proc.update_state(batch_update(removed=[0], moved=[(2, 0, ls.MoveDirectionality.UNIDIRECTIONAL)]))
+        reqs = {0: reqs[2], 1: reqs[1]}                  # row 2 -> row 0; row 2 now empty
+        self.check_rows(proc, reqs, 3, seed=2)
+
+        proc.update_state(batch_update(moved=[(0, 1, ls.MoveDirectionality.SWAP)]))
+        reqs = {0: reqs[1], 1: reqs[0]}
+        self.check_rows(proc, reqs, 3, seed=3)
+
+    def test_placeholder_ids_are_skipped(self):
+        p = ls.LlamaCppParams(20, 0.95, 0.05, 1.5, 0.0, 64)
+        proc = ls.LlamaCppSamplingV1(None, torch.device("cpu"), False)
+        proc.update_state(batch_update(added=[(0, SimpleNamespace(extra_args=xargs(p)), [3, 4], [7, -1])]))
+        with self.assertLogs("vllm.llamacpp_sampling", level="WARNING"):
+            self.check_rows(proc, {0: (p, [3, 4], [7])}, 1)
+
+    def test_old_builds_without_prompt_ids(self):
+        p = ls.LlamaCppParams(20, 0.95, 0.05, 1.5, 0.0, 64)
+        proc = ls.LlamaCppSamplingV1(None, torch.device("cpu"), False)
+        proc.update_state(batch_update(added=[(0, SimpleNamespace(extra_args=xargs(p)), [9, 9, 4])]))
+        self.check_rows(proc, {0: (p, [], [9, 9, 4])}, 1)
+
+    def test_exported_class_without_vllm_is_the_mrv2_one(self):
+        self.assertIs(ls.LlamaCppSampling, ls.LlamaCppSamplingMRv2)
+        self.assertFalse(ls.LlamaCppSamplingV1(None, torch.device("cpu")).is_argmax_invariant())
+
+
 if __name__ == "__main__":
     unittest.main()
