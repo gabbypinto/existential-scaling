@@ -1,5 +1,11 @@
-# Input for scripts/normalize_traces.py and scripts/verify_traces.py (data/v1/v1_clean.jsonl).
-# After new uploads: set hf.revision to the new dataset commit, then run both scripts.
+# After new uploads:
+#   1. python scripts/verify_traces.py     checks the raw logs (latest HF revision; prints its sha)
+#   2. set hf.revision below to that sha
+#   3. python scripts/normalize_traces.py  builds data/v1/v1_clean.jsonl from that revision
+# verify_traces.py reads only benchmarks, prompts, prompt_aliases, models and checks.
+# normalize_traces.py reads everything; sources / exclude_cells / supersede decide which
+# folders go into v1. A new model folder needs a line under `models`; its name ending
+# (-fp8, -fp8-dynamic, -otf-fp8, -v100) already picks its run_id in `sources`.
 
 hf:
   repo: MLAT/existential-scaling-logs

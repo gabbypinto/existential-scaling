@@ -297,6 +297,7 @@ services:
     volumes:
       - ./src:/app/src
       - ./configs:/app/configs
+      - ./scripts:/app/scripts:ro
       - ./requirements.txt:/app/requirements.txt
       - ./logs:/app/src/logs
       - pip-cache:/root/.cache/pip

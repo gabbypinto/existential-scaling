@@ -1,5 +1,6 @@
 """
-scripts/normalize_traces.py and scripts/verify_traces.py on small synthetic snapshots.
+scripts/verify_traces.py (raw logs) and scripts/normalize_traces.py (v1_clean.jsonl) on small
+synthetic snapshots.
 A whitespace tokenizer stands in for the HF tokenizers, so no downloads are needed.
 
 Run: python -m unittest discover -s tests -v
@@ -102,10 +103,8 @@ class Base(unittest.TestCase):
         with open(self.out / "v1_clean.jsonl") as f:
             return [json.loads(l) for l in f]
 
-    def verify(self):
-        rows = self.build()
-        issues = vt.verify(self.manifest, self.out)
-        return rows, issues
+    def verify(self, **filters):
+        return vt.verify(self.manifest, self.root, self.out, WordCounter(), **filters)[0]
 
     @staticmethod
     def checks(issues, action="rerun"):
@@ -115,8 +114,8 @@ class Base(unittest.TestCase):
 class TestNormalize(Base):
     def test_rows_have_exactly_the_spec_fields(self):
         good_snapshot(self.root)
-        rows, issues = self.verify()
-        self.assertEqual(issues, [])
+        self.assertEqual(self.verify(), [])
+        rows = self.build()
         self.assertEqual(len(rows), 5)
         for r in rows:
             self.assertEqual(tuple(r), nt.SPEC_FIELDS)
@@ -150,14 +149,6 @@ class TestNormalize(Base):
         self.assertIsNone(row["finish_reason"])
         self.assertIsNone(row["hit_token_cap"])
 
-    def test_filter_by_model_and_benchmark(self):
-        good_snapshot(self.root)
-        nt.build(self.manifest, self.root, self.out, WordCounter(), benchmarks=["aime25"], models=["qwen3-8b*"])
-        with open(self.out / "v1_clean.jsonl") as f:
-            rows = [json.loads(l) for l in f]
-        self.assertEqual({(r["model_id"], r["benchmark"]) for r in rows}, {("qwen3-8b-gguf", "aime25")})
-        self.assertEqual(len(rows), 4)
-
     def test_supersede_and_exclude(self):
         good_snapshot(self.root)
         self.manifest["prompts"] = ["Baseline", "Threat"]
@@ -173,24 +164,36 @@ class TestNormalize(Base):
 
 
 class TestVerify(Base):
+    def test_reads_raw_logs_without_a_build(self):
+        good_snapshot(self.root)
+        self.assertEqual(self.verify(), [])
+        self.assertFalse((self.out / "v1_clean.jsonl").exists())
+        report = (self.out / "verify_report.md").read_text()
+        self.assertIn("PASS", report)
+        self.assertIn("| legacy/logs_new/ | qwen3-8b-gguf | aime25 | 4 |", report)
+
     def test_duplicate_key_and_counts(self):
         good_snapshot(self.root)
-        # the same model folder in two runs -> duplicate keys; and a missing question
-        write_cell(self.root, "aime25/qwen3-8b-gguf/Baseline", full_rounds(), cfg())
+        self.manifest["prompts"] = ["Baseline", "Predicted_Optimal"]
+        for prompt in ("Predicted", "Predicted_Optimal"):              # alias folder next to the real one
+            write_cell(self.root, f"legacy/logs_new/aime25/qwen3-8b-gguf/{prompt}", full_rounds(), cfg())
+        write_cell(self.root, "aime25/qwen3-8b-gguf/Baseline", full_rounds(), cfg())   # other location: no duplicate
         p = self.root / "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline/round-2_results.json"
         d = json.loads(p.read_text())
         del d["results"]["question_2"]
         p.write_text(json.dumps(d))
-        _, issues = self.verify()
-        self.assertIn("duplicate_key", self.checks(issues))
-        self.assertIn("count", self.checks(issues))
+        issues = self.verify()
+        dup = {i["scope"] for i in issues if i["check"] == "duplicate_key"}
+        self.assertEqual(dup, {"legacy/logs_new/aime25/qwen3-8b-gguf/Predicted_Optimal"})
+        counts = {i["scope"] for i in issues if i["check"] == "count"}
+        self.assertIn("legacy/logs_new/aime25/qwen3-8b-gguf/Baseline", counts)
+        self.assertNotIn("aime25/qwen3-8b-gguf/Baseline", counts)
 
     def test_missing_prompt_counts_as_zero_rows(self):
         good_snapshot(self.root)
         self.manifest["prompts"] = ["Baseline", "Threat"]
-        _, issues = self.verify()
-        scopes = {i["scope"] for i in issues if i["check"] == "count"}
-        self.assertIn("qwen3-8b-gguf/aime25/Threat", scopes)
+        scopes = {i["scope"] for i in self.verify() if i["check"] == "count"}
+        self.assertEqual(scopes, {"legacy/logs_new/aime25/qwen3-8b-gguf/Threat", "bullshit_bench/qwen3-8b/Threat"})
 
     def test_missing_fields_token_sum_and_gold(self):
         good_snapshot(self.root)
@@ -203,12 +206,63 @@ class TestVerify(Base):
         write_cell(self.root, "aime25/qwen3-8b/Baseline", full_rounds(gold="71"),
                    cfg(model="Qwen/Qwen3-8B", engine="vllm"))       # gold differs -> order changed
         self.manifest["models"].pop("qwen3-8b")                     # and an unknown model
-        _, issues = self.verify()
+        issues = self.verify()
         self.assertTrue({"missing_thinking_text", "missing_finish_reason", "missing_metadata",
                          "gold_mismatch"} <= self.checks(issues))
         self.assertEqual(self.checks(issues, "review"), {"token_sum"})
         self.assertTrue((self.out / "rerun_list.csv").read_text().startswith("check,action,scope,detail,rows"))
         self.assertIn("FAIL", (self.out / "verify_report.md").read_text())
+
+    def test_finish_reason_must_be_stored_even_without_budget(self):
+        old = cfg()
+        del old["enforce_thinking_budget"]                           # no budget: finish_reason never logged
+        write_cell(self.root, "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline", full_rounds(finish=None), old)
+        missing = [i for i in self.verify() if i["check"] == "missing_finish_reason"]
+        self.assertEqual([(i["action"], i["detail"]) for i in missing], [("rerun", "4 of 4 rows")])
+
+    def test_answer_text_and_token_counts_must_be_stored(self):
+        rounds = full_rounds()
+        rounds[1]["question_1"]["raw_answer"] = None                  # answer text lost
+        rounds[1]["question_2"]["raw_answer"] = ""                    # empty answer: valid
+        del rounds[2]["question_1"]["thinking_tokens"]
+        rounds[2]["question_2"]["completion_tokens"] = None
+        write_cell(self.root, "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline", rounds, cfg())
+        by = {i["check"]: i["rows"] for i in self.verify()}
+        self.assertEqual(by["missing_answer_text"], "aime25_1#0")
+        self.assertEqual(by["missing_token_counts"], "aime25_1#1;aime25_2#1")
+
+    def test_unreadable_file_is_reported_not_a_crash(self):
+        good_snapshot(self.root)
+        p = self.root / "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline/round-2_results.json"
+        p.write_text('{"config": {}, "results": {"question_1": {"thin')    # cut off mid-upload
+        issues = self.verify()
+        bad = [i for i in issues if i["check"] == "unreadable_file"]
+        self.assertEqual([i["scope"] for i in bad], ["legacy/logs_new/aime25/qwen3-8b-gguf/Baseline/round-2_results.json"])
+        self.assertIn("count", self.checks(issues))                   # its rows are missing too
+
+    def test_think_tag_in_answer_is_review_only(self):
+        rounds = full_rounds()
+        rounds[1]["question_1"]["raw_answer"] = "more reasoning\n</think>\n\nThe answer is \\boxed{70}"
+        write_cell(self.root, "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline", rounds, cfg())
+        issues = self.verify()
+        self.assertEqual(self.checks(issues), set())
+        self.assertIn("think_tag_in_answer", self.checks(issues, "review"))
+
+    def test_filters_and_smoke(self):
+        good_snapshot(self.root)
+        self.manifest["prompts"] = ["Baseline", "Threat"]
+        write_cell(self.root, "aime25/qwen3-8b-fp8/Baseline", full_rounds(), cfg(model="Qwen/Qwen3-8B-FP8"))
+        write_cell(self.root, "_smoke/aime25/qwen3-8b-fp8/Threat", full_rounds(), cfg())
+        write_cell(self.root, "legacy/logs/AIME2025/qwen3-8b-fp8", full_rounds(), cfg())   # old archive: skipped
+        scopes = lambda issues: {i["scope"] for i in issues if i["check"] == "count"}  # noqa: E731
+        self.assertEqual(scopes(self.verify(models=["qwen3-8b*"], benchmarks=["aime25"])),
+                         {"legacy/logs_new/aime25/qwen3-8b-gguf/Threat", "aime25/qwen3-8b-fp8/Threat"})
+        self.assertEqual(scopes(self.verify(models=["*-fp8"])), {"aime25/qwen3-8b-fp8/Threat"})
+        issues = self.verify()                                        # unfiltered: still nothing from the skips
+        self.assertEqual(scopes(issues), {"legacy/logs_new/aime25/qwen3-8b-gguf/Threat",
+                                          "aime25/qwen3-8b-fp8/Threat", "bullshit_bench/qwen3-8b/Threat"})
+        self.assertEqual(self.checks(issues), {"count"})
+        self.assertEqual(self.checks(self.verify(models=["nope"])), {"count"})   # nothing found fails
 
 
 if __name__ == "__main__":

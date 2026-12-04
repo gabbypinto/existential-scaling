@@ -49,6 +49,9 @@
 # they go to logs/_smoke/... instead, so a later full run doesn't skip those prompts.
 # The config block of every log records QUANTIZATION (from the repo name or
 # VLLM_QUANTIZATION), the vLLM version and a chat-template fingerprint.
+# When the sweep ends (not with --limit), its raw logs are checked with verify_traces.py before
+# the upload: report in logs/vllm_sweep/verify/<model>/verify_report.md.
+# A FAIL still uploads, but the run exits non-zero (listed as FAILED in a --models queue).
 
 set -euo pipefail
 
@@ -89,7 +92,7 @@ while [[ $# -gt 0 ]]; do
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -298,8 +301,12 @@ SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks
 $OVERWRITE             && SWEEP_CMD+=" --overwrite"
 
 RUN_CMD="$SWEEP_CMD"
-if $UPLOAD && [[ -z "$LIMIT" ]]; then
-  RUN_CMD="$SWEEP_CMD; rc=\$?; python upload_logs.py --benchmarks $BENCHMARKS --model $MODEL_SHORT || echo 'WARNING: HF upload failed, logs are still local'; exit \$rc"
+if [[ -z "$LIMIT" ]]; then
+  # Check this run's own logs (counts, missing fields, model in the manifest), then upload either way
+  RUN_CMD+="; rc=\$?"
+  RUN_CMD+="; python ../scripts/verify_traces.py --logs-dir logs --models $MODEL_SHORT --benchmarks $BENCHMARKS --out-dir logs/vllm_sweep/verify/$MODEL_SHORT; vrc=\$?"
+  $UPLOAD && RUN_CMD+="; python upload_logs.py --benchmarks $BENCHMARKS --model $MODEL_SHORT || echo 'WARNING: HF upload failed, logs are still local'"
+  RUN_CMD+="; exit \$(( rc ? rc : vrc ))"
 fi
 
 echo "[3/3] Running sweep: $SWEEP_CMD"

@@ -2,6 +2,7 @@
 """
 Build data/v1/v1_clean.jsonl from a pinned revision of the HF logs dataset: one row per
 model x benchmark x prompt x question x sample, with exactly the fields in SPEC_FIELDS.
+Check the raw logs with verify_traces.py first; this script is run by hand afterwards.
 
 configs/v1_manifest.yaml gives the HF revision, the run_id of each dataset folder, the
 model table (backend, quantization, tokenizer) and which cells are left out (excluded,
@@ -14,9 +15,7 @@ or superseded by a re-run). Raw log files are only read.
   else "stop".
 
 Usage:
-  python scripts/normalize_traces.py          # everything -> data/v1/v1_clean.jsonl
-  python scripts/normalize_traces.py --models qwen3-8b-gguf --benchmarks gpqa
-                                              # a subset -> data/v1_partial/v1_clean.jsonl
+  python scripts/normalize_traces.py          # pinned hf.revision -> data/v1/v1_clean.jsonl
   python scripts/normalize_traces.py --snapshot-dir /path/to/local/copy
 """
 import argparse
@@ -32,7 +31,6 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = ROOT / "configs" / "v1_manifest.yaml"
 DEFAULT_OUT = ROOT / "data" / "v1"
-PARTIAL_OUT = ROOT / "data" / "v1_partial"   # filtered builds, so they never replace the full file
 
 SPEC_FIELDS = (
     "run_id", "model_id", "backend", "quantization", "benchmark", "question_id", "sample_idx",
@@ -186,15 +184,12 @@ def to_row(cell: dict, model: dict, judged: bool, cfg: dict, sample_idx: int, qk
     }
 
 
-def build(manifest: dict, root: Path, out_dir: Path, counter,
-          benchmarks: list | None = None, models: list | None = None) -> dict:
-    """Write v1_clean.jsonl. benchmarks / models (model_id globs) limit it to a subset."""
+def build(manifest: dict, root: Path, out_dir: Path, counter) -> dict:
+    """Write v1_clean.jsonl and v1_build_info.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cells = find_cells(root, manifest)
-    dropped = left_out(cells, manifest)   # on all cells, so a re-run still replaces its old cells
-    cells = [c for c in cells if c["cell_id"] not in dropped
-             and (not benchmarks or c["benchmark"] in benchmarks)
-             and (not models or any(fnmatchcase(c["model_id"], m) for m in models))]
+    dropped = left_out(cells, manifest)
+    cells = [c for c in cells if c["cell_id"] not in dropped]
     print(f"snapshot {root}: {len(cells)} cells ({len(dropped)} left out)")
 
     tmp = out_dir / "v1_clean.jsonl.tmp"
@@ -219,8 +214,7 @@ def build(manifest: dict, root: Path, out_dir: Path, counter,
     tmp.replace(out_dir / "v1_clean.jsonl")
 
     info = {"hf_repo": manifest["hf"]["repo"], "hf_revision": manifest["hf"]["revision"],
-            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "benchmarks": benchmarks, "models": models,
-            "n_cells": len(cells), "n_rows": n_rows,
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "n_cells": len(cells), "n_rows": n_rows,
             "left_out": [{"cell_id": k, "reason": v} for k, v in sorted(dropped.items())]}
     (out_dir / "v1_build_info.json").write_text(json.dumps(info, indent=2))
     print(f"wrote {out_dir / 'v1_clean.jsonl'} ({n_rows} rows) in {time.time() - t0:.0f}s")
@@ -231,15 +225,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
     ap.add_argument("--snapshot-dir", help="local copy of the dataset (default: download the pinned revision)")
-    ap.add_argument("--benchmarks", nargs="*", help="only these benchmarks")
-    ap.add_argument("--models", nargs="*", help="only these model_ids (globs ok, e.g. 'qwen3-8b*')")
-    ap.add_argument("--out-dir", help=f"default {DEFAULT_OUT.relative_to(ROOT)}, "
-                                      f"or {PARTIAL_OUT.relative_to(ROOT)} with --benchmarks/--models")
+    ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
-    out_dir = Path(args.out_dir) if args.out_dir else (PARTIAL_OUT if args.benchmarks or args.models else DEFAULT_OUT)
     manifest = load_manifest(args.manifest)
     root = Path(args.snapshot_dir) if args.snapshot_dir else download_snapshot(manifest)
-    build(manifest, root, out_dir, TokenCounter(), benchmarks=args.benchmarks, models=args.models)
+    build(manifest, root, Path(args.out_dir), TokenCounter())
     return 0
 
 

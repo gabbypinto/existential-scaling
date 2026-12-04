@@ -211,6 +211,8 @@ Uploads `<root>/<benchmark>/<model>/<prompt>/` to [MLAT/existential-scaling-logs
 ```bash
 bash scripts/upload_logs.sh --benchmarks gpqa,aime25 --model qwen3-8b
 bash scripts/upload_logs.sh --root logs_new --benchmarks gpqa --path-in-repo legacy/logs_new
+bash scripts/upload_logs.sh --root logs --path-in-repo legacy/logs -m "Old logs/ folder, moved to legacy/logs"
+
 ```
 
 <!-- ---

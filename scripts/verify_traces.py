@@ -1,159 +1,364 @@
 #!/usr/bin/env python3
 """
-Check data/v1/v1_clean.jsonl (from normalize_traces.py). Exit code 1 if any hard check fails.
+Check the raw eval logs: the HF logs dataset (default: its latest revision) or a local logs
+folder with the same layout. Run this first; normalize_traces.py builds data/v1/v1_clean.jsonl
+afterwards, by hand, from the revision you pin in configs/v1_manifest.yaml.
 
-Hard checks (rerun_list.csv, action "rerun"):
-  duplicate_key          (a) a (model_id, benchmark, prompt_id, question_id, sample_idx) key twice
-  count                  (b) rows per model x benchmark x prompt != questions x samples from the
-                         manifest; a prompt missing for a model x benchmark counts as 0 rows
-  missing_thinking_text  thinking_text is null
-  missing_finish_reason  finish_reason is null (stream dropped, or not logged and not rebuildable)
-  missing_metadata       backend/quantization null: model_id not in the manifest model table
-  gold_mismatch          one question_id with different gold_answer values across cells
+Every folder with round-N_results.json files is checked, legacy/logs_new/ included. Skipped:
+_smoke/ (smoke tests) and legacy/logs/ (pre-study archive in an older layout with no prompt
+folders and other benchmark names; not used by the analysis). A folder is <location><benchmark>/<model>/<prompt>/, where location is
+"" or e.g. "legacy/logs_new/"; each location is checked on its own and issues show the full
+path. From the manifest only benchmarks, prompts, prompt_aliases, models and checks are used.
+
+The point: every question of every run has its full raw trace stored, so later analysis can
+work from the saved logs without re-running inference. "Stored" means present in the log
+file itself (normalize_traces.py can still rebuild a missing finish_reason for v1).
+
+Hard checks (rerun_list.csv, action "rerun"; exit code 1 if any):
+  unreadable_file        a round file that is not valid JSON or has no "results" (its rows then
+                         also show as missing under count)
+  duplicate_key          (a) one (location, model, benchmark, prompt, question, round) twice,
+                         e.g. a Predicted folder next to Predicted_Optimal
+  count                  (b) rows per location x model x benchmark x prompt != questions x
+                         samples, i.e. every question with every sample (all 10 AIME rounds);
+                         a prompt missing for a model x benchmark counts as 0 rows
+  missing_thinking_text  thinking (the <think> text) is null
+  missing_answer_text    raw_answer (the final answer text) is null; "" is a valid empty answer
+  missing_token_counts   thinking_tokens or completion_tokens is null
+  missing_finish_reason  finish_reason is null: a dropped stream (a few rows), or a run that never
+                         logged it (all rows of the folder; the no-budget phase-1 runs)
+  missing_metadata       model folder not in the manifest's models table (no backend/quantization)
+  gold_mismatch          one question with different correct_answer values across folders
                          (the dataset order changed between runs)
-Review (listed with action "review", does not fail):
-  token_sum              (c) |thinking_tokens + answer_tokens - total_output_tokens| above the
-                         manifest tolerance. Usually sampled token splits that re-tokenize
-                         differently (long repetition loops), not lost text.
+Review (action "review", does not fail):
+  token_sum              (c) |thinking_tokens + answer tokens - completion_tokens| above the
+                         manifest tolerance; answer tokens = raw_answer counted with the model's
+                         tokenizer. thinking_tokens is the stored thinking text re-tokenized and
+                         completion_tokens comes from the server, so a large gap would mean lost
+                         text; usually it is token splits that re-tokenize differently (long
+                         repetition loops).
+  think_tag_in_answer    the answer text contains <think> or </think>: the model kept reasoning
+                         after the thinking budget closed its thinking, then closed it itself.
+                         Nothing is lost, but the answer text holds extra reasoning.
 
-Writes verify_report.md (with a per model x benchmark summary) and rerun_list.csv next to the input.
+Prints a short summary (one line per model, hard issues with a few examples, then PASS/FAIL) and
+writes the full verify_report.md (with a per model x benchmark table) and rerun_list.csv to --out-dir.
 
-Usage: python scripts/verify_traces.py [--in-dir data/v1]
+Usage:
+  python scripts/verify_traces.py                                  # latest HF revision, everything
+  python scripts/verify_traces.py --models 'gemma-*' --benchmarks gpqa aime25
+  python scripts/verify_traces.py --revision <sha>
+  python scripts/verify_traces.py --logs-dir logs --models qwen3.5-9b-fp8-dynamic-v100
 """
 import argparse
 import csv
 import json
+import re
 import sys
 from collections import Counter, defaultdict
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from normalize_traces import DEFAULT_MANIFEST, DEFAULT_OUT, load_manifest  # noqa: E402
+import yaml
 
-KEY = ("model_id", "benchmark", "prompt_id", "question_id", "sample_idx")
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MANIFEST = ROOT / "configs" / "v1_manifest.yaml"
+DEFAULT_OUT = ROOT / "data" / "verify"
+
+ROUND_RE = re.compile(r"round-(\d+)_results\.json$")
+QKEY_RE = re.compile(r"question_(\d+)$")
+SKIP = [("_smoke",), ("legacy", "logs")]   # path prefixes not checked (see the docstring)
 
 
-def verify(manifest: dict, in_dir: Path) -> list[dict]:
-    """Returns the issues (hard and review) and writes the report and rerun list."""
+def download(manifest: dict, revision: str, models: list | None, benchmarks: list | None) -> tuple[Path, str]:
+    """The *.json files of one HF revision (only the matching folders when filtered) -> (path, sha)."""
+    from huggingface_hub import HfApi, snapshot_download
+    hf = manifest["hf"]
+    sha = HfApi().repo_info(hf["repo"], repo_type=hf["repo_type"], revision=revision).sha
+    patterns = [f"*{b}/{m}/*.json" for b in benchmarks or ["*"] for m in models or ["*"]]
+    path = snapshot_download(hf["repo"], repo_type=hf["repo_type"], revision=sha,
+                             allow_patterns=patterns, max_workers=16)
+    return Path(path), sha
+
+
+class TokenCounter:
+    """Offline token counts with each model's HF tokenizer (no special tokens added)."""
+
+    def __init__(self):
+        self._tok = {}
+
+    def count(self, repo: str | None, texts: list) -> list:
+        if repo is None:
+            return [None] * len(texts)
+        if repo not in self._tok:
+            from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
+            tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json"))
+            tok.no_truncation()
+            tok.no_padding()
+            self._tok[repo] = tok
+        out = [None if t is None else 0 for t in texts]
+        idx = [i for i, t in enumerate(texts) if t]
+        for i, enc in zip(idx, self._tok[repo].encode_batch([texts[i] for i in idx], add_special_tokens=False)):
+            out[i] = len(enc.ids)
+        return out
+
+
+def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: list | None) -> list[dict]:
+    """Every <location><benchmark>/<model>/<prompt>/ folder with round files, except SKIP."""
+    by_dir: dict[Path, list[Path]] = {}
+    for f in root.rglob("round-*_results.json"):
+        by_dir.setdefault(f.parent, []).append(f)
+    folders = []
+    for d, files in sorted(by_dir.items()):
+        parts = d.relative_to(root).parts
+        if len(parts) < 3 or any(parts[:len(x)] == x for x in SKIP):
+            continue
+        *loc, benchmark, model, prompt = parts
+        if (benchmarks and benchmark not in benchmarks) or (models and not any(fnmatchcase(model, m) for m in models)):
+            continue
+        folders.append({"location": "".join(p + "/" for p in loc), "benchmark": benchmark, "model": model,
+                        "prompt": aliases.get(prompt, prompt),
+                        "files": sorted(files, key=lambda p: int(ROUND_RE.search(p.name).group(1)))})
+    return folders
+
+
+REVIEW_CHECKS = {"token_sum", "think_tag_in_answer"}
+
+
+def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | None = None,
+           benchmarks: list | None = None, source: str | None = None) -> tuple[list[dict], dict]:
+    """Returns the issues (hard and review) and the per model x benchmark summary, and writes
+    the report and rerun list."""
     checks = manifest["checks"]
     benches = manifest["benchmarks"]
     prompts = set(manifest["prompts"])
+    known = manifest["models"]
+    folders = find_folders(root, manifest.get("prompt_aliases", {}), models, benchmarks)
+    print(f"Checking {source or root}: {len(folders)} prompt folders")
 
     issues = []
     seen = Counter()
-    cell_rows = Counter()                      # (model, bench, prompt) -> rows
-    cell_keys = defaultdict(set)               # (model, bench, prompt) -> {(question_id, sample_idx)}
+    cell_rows = Counter()                      # (location, benchmark, model, prompt) -> rows
+    cell_keys = defaultdict(set)               # same -> {(question_id, sample_idx)}
     golds = defaultdict(lambda: defaultdict(set))
-    missing = defaultdict(lambda: defaultdict(list))
+    missing = defaultdict(lambda: defaultdict(list))   # check -> (location, model, scope) -> row ids
+    scope_rows = Counter()                     # prompt folder -> rows
     summary = defaultdict(Counter)
 
-    def issue(check, scope, detail, action="rerun", rows=None):
+    def issue(check, scope, detail, action="rerun", rows=None, model=None):   # model = (location, model)
         issues.append({"check": check, "action": action, "scope": scope, "detail": detail,
-                       "rows": ";".join(rows or [])})
+                       "rows": ";".join(rows or []), "model": model})
 
-    with open(in_dir / "v1_clean.jsonl") as f:
-        for line in f:
-            r = json.loads(line)
-            key = tuple(r[k] for k in KEY)
-            seen[key] += 1
-            cell = (r["model_id"], r["benchmark"], r["prompt_id"])
+    if not folders:
+        issue("count", "-", "no log folders found (check --models / --benchmarks)")
+
+    for fd in folders:
+        loc, b, m, p = fd["location"], fd["benchmark"], fd["model"], fd["prompt"]
+        cell = (loc, b, m, p)
+        scope = f"{loc}{b}/{m}/{p}"
+        judged = benches.get(b, {}).get("judged", False)
+        entry = known.get(m) or {}
+        if entry.get("backend") is None or entry.get("quantization") is None:
+            issue("missing_metadata", scope, f"{m} is not in the manifest's models table", model=(loc, m))
+
+        recs = []
+        for path in fd["files"]:
+            try:
+                data = json.loads(path.read_text())
+                results = data["results"]
+                if not isinstance(results, dict):
+                    raise ValueError("results is not a dict")
+            except (ValueError, KeyError, TypeError, UnicodeDecodeError) as e:
+                issue("unreadable_file", f"{scope}/{path.name}", f"{type(e).__name__}: {e}"[:200], model=(loc, m))
+                continue
+            sample_idx = int(ROUND_RE.search(path.name).group(1)) - 1
+            for qkey, rec in results.items():
+                recs.append((f"{b}_{int(QKEY_RE.search(qkey).group(1))}", sample_idx, rec))
+        answer_tokens = counter.count(entry.get("tokenizer"), [rec.get("raw_answer") for *_, rec in recs])
+
+        for (qid, s, rec), a in zip(recs, answer_tokens):
+            row_id = f"{qid}#{s}"
+            seen[cell + (qid, s)] += 1
             cell_rows[cell] += 1
-            cell_keys[cell].add((r["question_id"], r["sample_idx"]))
-            row_id = f"{r['question_id']}#{r['sample_idx']}"
-            if r["gold_answer"] is not None:
-                golds[(r["benchmark"], r["question_id"])][str(r["gold_answer"])].add("/".join(cell))
+            cell_keys[cell].add((qid, s))
+            scope_rows[scope] += 1
 
-            for field, check in (("thinking_text", "missing_thinking_text"),
-                                 ("finish_reason", "missing_finish_reason")):
-                if r[field] is None:
-                    missing[check][cell].append(row_id)
-            if r["backend"] is None or r["quantization"] is None:
-                missing["missing_metadata"][cell].append(row_id)
+            gold = rec.get("correct_answer")
+            if gold is not None:
+                if b.startswith("aime"):
+                    try:
+                        gold = str(int(gold))   # "025" and 25 are the same AIME answer
+                    except (TypeError, ValueError):
+                        pass
+                golds[(b, qid)][str(gold)].add(scope)
 
-            t, a, total = r["thinking_tokens"], r["answer_tokens"], r["total_output_tokens"]
+            answer, finish = rec.get("raw_answer"), rec.get("finish_reason")
+            t, total = rec.get("thinking_tokens"), rec.get("completion_tokens")
+            for check, bad in (("missing_thinking_text", rec.get("thinking") is None),
+                               ("missing_answer_text", answer is None),
+                               ("missing_token_counts", t is None or total is None),
+                               ("missing_finish_reason", finish is None),
+                               ("think_tag_in_answer", bool(answer) and ("<think>" in answer or "</think>" in answer))):
+                if bad:
+                    missing[check][(loc, m, scope)].append(row_id)
+
             if None not in (t, a, total):
                 tol = max(checks["token_sum_abs_tolerance"], checks["token_sum_rel_tolerance"] * total)
                 if abs(t + a - total) > tol:
-                    issue("token_sum", "/".join(cell), f"{row_id}: thinking {t} + answer {a} vs total {total}",
-                          action="review", rows=[row_id])
+                    issue("token_sum", scope, f"{row_id}: thinking {t} + answer {a} vs total {total}",
+                          action="review", rows=[row_id], model=(loc, m))
 
-            s = summary[(r["model_id"], r["benchmark"])]
-            s["rows"] += 1
-            s["correct"] += r["is_correct"] is True
-            s["graded"] += r["is_correct"] is not None
-            s["hit_token_cap"] += r["hit_token_cap"] is True
-            s["no_extracted_answer"] += r["extracted_answer"] is None
+            if judged:   # LLM-judged (BullshitBench): score 0/1/2, null until graded
+                correct = None if rec.get("score") is None else rec["score"] == 2
+            else:
+                correct = rec.get("correct", rec.get("passed_all_tests"))
+            extracted = (rec.get("extracted_code") or None) if "extracted_code" in rec else rec.get("extracted_answer")
+            sm = summary[(loc, m, b)]
+            sm["rows"] += 1
+            sm["correct"] += bool(correct)
+            sm["graded"] += correct is not None
+            sm["hit_token_cap"] += finish == "length"
+            sm["no_extracted_answer"] += extracted is None
 
     # (a) duplicate keys
     for key, n in seen.items():
         if n > 1:
-            issue("duplicate_key", "/".join(map(str, key[:3])), f"{key[3]}#{key[4]} appears {n} times")
+            loc, b, m, p, qid, s = key
+            issue("duplicate_key", f"{loc}{b}/{m}/{p}", f"{qid}#{s} appears {n} times", model=(loc, m))
 
     # (b) exact counts, with missing prompts as 0 rows
-    for m, b in sorted({(m, b) for m, b, _ in cell_rows}):
-        for p in sorted(prompts | {p for mm, bb, p in cell_rows if (mm, bb) == (m, b)}):
-            cell, spec = (m, b, p), benches.get(b)
+    for loc, b, m in sorted({c[:3] for c in cell_rows}):
+        for p in sorted(prompts | {c[3] for c in cell_rows if c[:3] == (loc, b, m)}):
+            cell, spec, scope = (loc, b, m, p), benches.get(b), f"{loc}{b}/{m}/{p}"
             if spec is None or p not in prompts:
-                issue("count", "/".join(cell), f"benchmark or prompt not in the manifest ({cell_rows[cell]} rows)")
+                issue("count", scope, f"benchmark or prompt not in the manifest ({cell_rows[cell]} rows)",
+                      model=(loc, m))
                 continue
             want = spec["questions"] * spec["samples"]
             got = cell_rows[cell]
             expected = {(f"{b}_{q}", s) for q in range(1, spec["questions"] + 1) for s in range(spec["samples"])}
             absent = sorted(expected - cell_keys[cell])
             if got != want or absent:
-                issue("count", "/".join(cell), f"{got} rows, expected {want}"
+                issue("count", scope, f"{got} rows, expected {want}"
                       + (f"; {len(absent)} question x sample missing" if absent else ""),
-                      rows=[f"{q}#{s}" for q, s in absent[:50]])
+                      rows=[f"{q}#{s}" for q, s in absent[:50]], model=(loc, m))
 
-    for check, by_cell in missing.items():
-        for cell, rows in sorted(by_cell.items()):
-            issue(check, "/".join(cell), f"{len(rows)} rows", rows=rows)
+    for check, by_scope in sorted(missing.items()):
+        for (loc, m, scope), rows in sorted(by_scope.items()):
+            issue(check, scope, f"{len(rows)} of {scope_rows[scope]} rows", rows=rows, model=(loc, m),
+                  action="review" if check in REVIEW_CHECKS else "rerun")
 
     for (b, q), values in sorted(golds.items()):
         if len(values) > 1:
-            issue("gold_mismatch", f"{b}/{q}", "; ".join(f"{g!r} in {len(c)} cells (e.g. {sorted(c)[0]})"
+            issue("gold_mismatch", f"{b}/{q}", "; ".join(f"{g!r} in {len(c)} folders (e.g. {sorted(c)[0]})"
                                                          for g, c in values.items()))
 
-    write_report(in_dir, issues, summary)
-    return issues
+    write_report(out_dir, issues, summary, source or str(root))
+    return issues, summary
 
 
-def write_report(in_dir: Path, issues: list[dict], summary: dict) -> None:
+def write_report(out_dir: Path, issues: list[dict], summary: dict, source: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
     hard = [i for i in issues if i["action"] == "rerun"]
     review = [i for i in issues if i["action"] == "review"]
-    with open(in_dir / "rerun_list.csv", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["check", "action", "scope", "detail", "rows"])
+    with open(out_dir / "rerun_list.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["check", "action", "scope", "detail", "rows"], extrasaction="ignore")
         w.writeheader()
         w.writerows(issues)
 
-    L = [f"# v1 verification: {'FAIL' if hard else 'PASS'}\n",
+    L = [f"# Log verification: {'FAIL' if hard else 'PASS'}\n",
+         f"Logs: {source}\n",
          f"{len(hard)} hard issues, {len(review)} rows to review. Details: rerun_list.csv\n"]
-    for title, items in (("Hard issues", hard), ("Review (token sum)", review)):
+    for title, items in (("Hard issues", hard), ("Review (not a failure)", review)):
         L.append(f"## {title}\n")
         by = Counter(i["check"] for i in items)
         L.extend(f"- `{c}`: {n}" for c, n in sorted(by.items()))
         L.extend(f"  - `{i['scope']}`: {i['detail']}" for i in items[:60])
         L.append("" if items else "None.\n")
     L.append("## Per model x benchmark\n")
-    L.append("| Model | Benchmark | Rows | Accuracy | hit_token_cap | no extracted_answer |")
-    L.append("|---|---|---|---|---|---|")
-    for (m, b), s in sorted(summary.items()):
+    L.append("| Location | Model | Benchmark | Rows | Accuracy | hit_token_cap | no extracted_answer |")
+    L.append("|---|---|---|---|---|---|---|")
+    for (loc, m, b), s in sorted(summary.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2])):
         acc = f"{s['correct'] / s['graded']:.3f}" if s["graded"] else "ungraded"
-        L.append(f"| {m} | {b} | {s['rows']:,} | {acc} | {s['hit_token_cap']:,} | {s['no_extracted_answer']:,} |")
-    (in_dir / "verify_report.md").write_text("\n".join(L) + "\n")
+        L.append(f"| {loc or '(top)'} | {m} | {b} | {s['rows']:,} | {acc} | {s['hit_token_cap']:,} | "
+                 f"{s['no_extracted_answer']:,} |")
+    (out_dir / "verify_report.md").write_text("\n".join(L) + "\n")
+
+
+def print_summary(issues: list[dict], summary: dict, report: Path, examples: int = 3) -> None:
+    """Short terminal summary: one line per model, hard issues with a few examples, PASS/FAIL."""
+    hard = [i for i in issues if i["action"] == "rerun"]
+    review = [i for i in issues if i["action"] == "review"]
+    per_model = defaultdict(lambda: {"benchmarks": set(), "rows": 0, "cap": 0, "issues": 0})
+    for (loc, m, b), s in summary.items():
+        e = per_model[(loc, m)]
+        e["benchmarks"].add(b)
+        e["rows"] += s["rows"]
+        e["cap"] += s["hit_token_cap"]
+    for i in hard:
+        if i["model"]:
+            per_model[i["model"]]["issues"] += 1
+
+    if per_model:
+        names = {k: f"{k[0]}{k[1]}" for k in per_model}
+        w = max(len("model"), *map(len, names.values()))
+        print(f"\n  {'model':<{w}}  benchmarks        rows   hit cap  hard issues")
+        for k in sorted(per_model, key=lambda k: (k[1], k[0])):
+            e = per_model[k]
+            print(f"  {names[k]:<{w}}  {len(e['benchmarks']):>10}  {e['rows']:>10,}  {e['cap']:>8,}  "
+                  f"{e['issues'] or '-'}")
+        rows = sum(e["rows"] for e in per_model.values())
+        benches = {b for e in per_model.values() for b in e["benchmarks"]}
+        print(f"  {len(per_model)} models, {len(benches)} benchmarks, {rows:,} rows")
+
+    if hard:
+        print("\nHard issues:")
+        by = defaultdict(list)
+        for i in hard:
+            by[i["check"]].append(i)
+        w = max(map(len, by))
+        for check, items in sorted(by.items()):
+            for n, i in enumerate(items[:examples]):
+                head = f"{check:<{w}}  {len(items):>5}" if n == 0 else " " * (w + 7)
+                print(f"  {head}  {i['scope']}: {i['detail']}")
+            if len(items) > examples:
+                print(f"  {' ' * (w + 7)}  ... {len(items) - examples} more in the report")
+    if review:
+        rows = Counter()
+        for i in review:
+            rows[i["check"]] += len(i["rows"].split(";"))
+        print("\nReview (not a failure; listed in the report): "
+              + ", ".join(f"{c} {n:,} rows" for c, n in sorted(rows.items())))
+
+    if report.is_absolute() and report.is_relative_to(Path.cwd()):
+        report = report.relative_to(Path.cwd())
+    print(f"\n{'FAIL' if hard else 'PASS'}: {len(hard)} hard issues. Report: {report}"
+          + (" (rows to re-run: rerun_list.csv next to it)" if hard else ""))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
-    ap.add_argument("--in-dir", default=str(DEFAULT_OUT))
+    ap.add_argument("--logs-dir", help="check a local logs folder (same layout) instead of the HF dataset")
+    ap.add_argument("--revision", default="main", help="HF revision to check (default: the latest)")
+    ap.add_argument("--models", nargs="*", help="model folder names, globs ok (e.g. 'gemma-*')")
+    ap.add_argument("--benchmarks", nargs="*", help="only these benchmarks")
+    ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
-    issues = verify(load_manifest(args.manifest), Path(args.in_dir))
-    hard = [i for i in issues if i["action"] == "rerun"]
-    for c, n in sorted(Counter(i["check"] for i in issues).items()):
-        print(f"  {c}: {n}")
-    print(f"{'FAIL' if hard else 'PASS'}: {len(hard)} hard issues; report {Path(args.in_dir) / 'verify_report.md'}")
-    return 1 if hard else 0
+    split = lambda xs: [x for a in xs for x in a.split(",") if x] if xs else None  # noqa: E731  (a,b or a b)
+    models, benchmarks = split(args.models), split(args.benchmarks)
+
+    manifest = yaml.safe_load(Path(args.manifest).read_text())
+    if args.logs_dir:
+        root, source = Path(args.logs_dir), args.logs_dir
+    else:
+        root, sha = download(manifest, args.revision, models, benchmarks)
+        source = f"{manifest['hf']['repo']} revision {sha}"
+    out_dir = Path(args.out_dir)
+    issues, summary = verify(manifest, root, out_dir, TokenCounter(), models, benchmarks, source)
+    print_summary(issues, summary, out_dir / "verify_report.md")
+    return 1 if any(i["action"] == "rerun" for i in issues) else 0
 
 
 if __name__ == "__main__":
