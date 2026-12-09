@@ -1,0 +1,21 @@
+# configs/model_bullshit.yaml for Gemma 4 (google/gemma-4-*): same BullshitBench protocol
+# (temperature 0, vLLM's own sampler); only the string that closes a budget-cut thinking
+# differs: Gemma 4 thinks inside <|channel>thought ... \n<channel|> (see model_gemma4.yaml).
+# Use with: bash scripts/run_vllm_sweep.sh --model-cfg model_bullshit_gemma4 --quantization fp8 ...
+
+context_window: 32768
+
+enable_thinking: true
+thinking_budget: 15000
+enforce_thinking_budget: true
+max_output_tokens: 10000
+
+sampler_semantics: vllm
+forced_think_end: "\n<channel|>"
+
+thinking_temp: 0.0
+nonthinking_temp: 0.0
+top_p: 0.95
+top_k: 20
+presence_penalty: 1.5
+repetition_penalty: 1.0

@@ -212,12 +212,17 @@ logs
 logs_new
 .env.dgx_spark
 .env.v100*
+.env.judge*
 models
 metrics_summary.json
 plots/*
 prompts/*
 .claude
 .env.spark
+.env.overleaf
 
 # normalized trace sets (scripts/normalize_traces.py)
 /data/
+
+# local clone of the Overleaf paper project (scripts/sync_overleaf.sh)
+/.overleaf/

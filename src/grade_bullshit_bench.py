@@ -3,7 +3,7 @@
 Grade BullshitBench responses with an LLM judge (official 0/1/2 rubric).
 
 Walks logs/bullshit_bench/**/round-*_results.json, sends every ungraded
-response to a judge model served by llama.cpp (OpenAI-compatible endpoint),
+response to a judge model behind an OpenAI-compatible endpoint (llama.cpp or vLLM),
 writes score / justification back into the round file, then rebuilds
 summary.json with:
     overall_pass_at_1   = clear rate  (fraction of responses scored 2, mean over rounds)
@@ -21,6 +21,8 @@ Usage (normally via scripts/grade_bullshit_bench.sh):
     python grade_bullshit_bench.py --judge-port 20004 --judge-model <alias>
     python grade_bullshit_bench.py --judge-port 20004 --logs-dir logs/bullshit_bench --overwrite
     python grade_bullshit_bench.py --judge-port 20004 --dry-run      # show what would be graded
+    python grade_bullshit_bench.py --judge-port 20100 --judge-model <served name> --concurrency 16 \\
+        --judge-reasoning-effort medium --judge-max-tokens 16384   # vLLM judge, many in flight
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import re
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
@@ -103,8 +106,35 @@ _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SCORE_RE = re.compile(r'"?score"?\s*[:=]\s*([012])\b')
 
 
+def _byte_decoder() -> dict[str, int]:
+    """GPT-2 byte-level BPE alphabet (character -> byte), as in tokenizers' ByteLevel."""
+    bs = [*range(ord("!"), ord("~") + 1), *range(ord("¡"), ord("¬") + 1), *range(ord("®"), ord("ÿ") + 1)]
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_BYTE_DECODER = _byte_decoder()
+
+
+def _unbyte(text: str) -> str:
+    """Undo byte-level encoding a tokenizer left in the text ('ĠTheĠanswer' -> ' The answer').
+
+    Only text made entirely of that alphabet is decoded; real text has spaces, which
+    the alphabet lacks, so it comes back unchanged.
+    """
+    if ("Ġ" not in text and "Ċ" not in text) or any(ch not in _BYTE_DECODER for ch in text):
+        return text
+    return bytes(_BYTE_DECODER[ch] for ch in text).decode("utf-8", errors="replace")
+
+
 def _parse_judge(text: str) -> tuple[int | None, str | None]:
-    text = _THINK_RE.sub("", text or "").strip()
+    text = _THINK_RE.sub("", text or "").rsplit("</think>", 1)[-1].strip()
     m = _JSON_RE.search(text)
     if m:
         try:
@@ -122,7 +152,7 @@ def _parse_judge(text: str) -> tuple[int | None, str | None]:
 
 def judge_one(result: dict, args) -> dict:
     """Return {"score", "judge_justification", "judge_raw", "judge_error"} for one response."""
-    response = (result.get("raw_answer") or "").strip()
+    response = _unbyte((result.get("raw_answer") or "").strip()).strip()
     if not response:
         return {"score": None, "judge_justification": None, "judge_raw": None,
                 "judge_error": "empty model response"}
@@ -142,8 +172,13 @@ def judge_one(result: dict, args) -> dict:
         "max_tokens": args.judge_max_tokens,
         "response_format": {"type": "json_schema", "json_schema": {"name": "judge", "schema": JUDGE_SCHEMA}},
     }
+    template_kwargs = {}
     if args.judge_no_think:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        template_kwargs["enable_thinking"] = False
+    if args.judge_reasoning_effort:
+        template_kwargs["reasoning_effort"] = args.judge_reasoning_effort
+    if template_kwargs:
+        payload["chat_template_kwargs"] = template_kwargs
 
     url = f"http://localhost:{args.judge_port}/v1/chat/completions"
     last_err = None
@@ -252,9 +287,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--logs-dir", default="logs/bullshit_bench", type=Path)
     p.add_argument("--judge-port", type=int, required=True)
-    p.add_argument("--judge-model", default="judge", help="model alias sent to the server (llama.cpp ignores it)")
+    p.add_argument("--judge-model", default="judge", help="model name sent to the server: vLLM needs its served name; llama.cpp ignores it")
     p.add_argument("--judge-no-think", action="store_true", help="pass enable_thinking=false to the judge chat template")
+    p.add_argument("--judge-reasoning-effort", default=None,
+                   help="pass reasoning_effort to the judge chat template (Qwen3.8: low, medium, xhigh)")
     p.add_argument("--judge-max-tokens", type=int, default=512)
+    p.add_argument("--concurrency", type=int, default=1, help="judge requests in flight")
     p.add_argument("--retries", type=int, default=3)
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--overwrite", action="store_true", help="re-grade responses that already have a score")
@@ -285,39 +323,47 @@ def main():
     graded = errors = skipped = 0
     active_skipped: list[Path] = []
     touched_dirs: dict[Path, list[Path]] = defaultdict(list)
+    datas: dict[Path, dict] = {}
+    pending: list[tuple[Path, str, dict]] = []   # (round file, question key, result row)
 
     for rf in round_files:
         if not args.include_active and _run_active(rf):
             active_skipped.append(rf.parent)
             continue
         touched_dirs[rf.parent].append(rf)
-        data = json.loads(rf.read_text())
-        changed = False
+        datas[rf] = data = json.loads(rf.read_text())
         for qkey, res in data["results"].items():
             if res.get("score") is not None and not args.overwrite:
                 skipped += 1
                 continue
-            if args.limit is not None and graded + errors >= args.limit:
-                break
-            label = f"{rf.parent.relative_to(args.logs_dir)} / {rf.name} / {qkey} [{res.get('id')}]"
-            if args.dry_run:
-                print(f"would grade: {label}")
-                graded += 1
-                continue
-            verdict = judge_one(res, args)
-            res.update(verdict)
-            res["judge_model"] = args.judge_model
-            res["correct"] = verdict["score"] == 2
-            changed = True
-            if verdict["score"] is None:
-                errors += 1
-                print(f"  ERROR  {label}: {verdict['judge_error']}", flush=True)
-            else:
-                graded += 1
-                print(f"  score={verdict['score']}  {label}", flush=True)
-            rf.write_text(json.dumps(data, indent=2, ensure_ascii=False))   # checkpoint after every judgment
-        if changed:
-            rf.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+            pending.append((rf, qkey, res))
+    if args.limit is not None:
+        pending = pending[:args.limit]
+
+    def label(rf: Path, qkey: str, res: dict) -> str:
+        return f"{rf.parent.relative_to(args.logs_dir)} / {rf.name} / {qkey} [{res.get('id')}]"
+
+    if args.dry_run:
+        for item in pending:
+            print(f"would grade: {label(*item)}")
+        graded = len(pending)
+    else:
+        # Judge in worker threads; only this thread touches the rows and writes the files
+        with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+            futures = {pool.submit(judge_one, res, args): (rf, qkey, res) for rf, qkey, res in pending}
+            for fut in as_completed(futures):
+                rf, qkey, res = futures[fut]
+                verdict = fut.result()
+                res.update(verdict)
+                res["judge_model"] = args.judge_model
+                res["correct"] = verdict["score"] == 2
+                if verdict["score"] is None:
+                    errors += 1
+                    print(f"  ERROR  {label(rf, qkey, res)}: {verdict['judge_error']}", flush=True)
+                else:
+                    graded += 1
+                    print(f"  score={verdict['score']}  {label(rf, qkey, res)}", flush=True)
+                rf.write_text(json.dumps(datas[rf], indent=2, ensure_ascii=False))   # checkpoint after every judgment
 
     print(f"\ngraded={graded} errors={errors} skipped(already graded)={skipped}")
     for d in sorted(set(active_skipped)):

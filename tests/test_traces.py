@@ -103,8 +103,9 @@ class Base(unittest.TestCase):
         with open(self.out / "v1_clean.jsonl") as f:
             return [json.loads(l) for l in f]
 
-    def verify(self, **filters):
-        return vt.verify(self.manifest, self.root, self.out, WordCounter(), **filters)[0]
+    def verify(self, include_legacy=True, **filters):   # most tests put their cells in legacy/logs_new/
+        return vt.verify(self.manifest, self.root, self.out, WordCounter(), include_legacy=include_legacy,
+                         **filters)[0]
 
     @staticmethod
     def checks(issues, action="rerun"):
@@ -171,6 +172,16 @@ class TestVerify(Base):
         report = (self.out / "verify_report.md").read_text()
         self.assertIn("PASS", report)
         self.assertIn("| legacy/logs_new/ | qwen3-8b-gguf | aime25 | 4 |", report)
+
+    def test_legacy_logs_new_skipped_by_default(self):
+        good_snapshot(self.root)
+        p = self.root / "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline/round-1_results.json"
+        d = json.loads(p.read_text())
+        del d["results"]["question_1"]["finish_reason"]
+        p.write_text(json.dumps(d))
+        self.assertEqual(self.verify(include_legacy=False), [])
+        self.assertNotIn("legacy/logs_new/", (self.out / "verify_report.md").read_text())
+        self.assertIn("missing_finish_reason", self.checks(self.verify()))
 
     def test_duplicate_key_and_counts(self):
         good_snapshot(self.root)

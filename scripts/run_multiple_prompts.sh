@@ -50,7 +50,7 @@ command -v screen >/dev/null 2>&1 || { echo "ERROR: screen not found — install
 
 _env_val() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '[:space:]' || true; }
 
-# Derive a clean screen session name from a model identifier (same as run_batch_job.sh):
+# Derive a clean screen session name from a model identifier:
 #   unsloth/Qwen3.5-9B-GGUF → qwen3_5_9b
 _session_name() {
   echo "$1" \

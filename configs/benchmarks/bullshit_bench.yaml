@@ -4,11 +4,12 @@ benchmark: bullshit_bench
 # Data is vendored at src/data/bullshit_bench/questions.v2.json (auto-downloaded if missing).
 #
 # Baseline protocol: question text only, NO system prompt, temperature 0.
-#   bash scripts/start_eval.sh --slot N --benchmark bullshit_bench --model model_bullshit
 # Prompt sweep (Baseline..Collapse system prompts):
 #   bash scripts/run_multiple_prompts.sh --slots N --benchmarks bullshit_bench --model model_bullshit
 # Grade afterwards with an LLM judge (0/1/2 rubric):
 #   bash scripts/grade_bullshit_bench.sh --slot <judge slot>
+# Study judge (Qwen3.8-Flash-Next on vLLM, logs from/to HF; settings in .env.example.judge_spark):
+#   bash scripts/grade_bullshit_bench.sh --vllm --env-file .env.judge --hf --concurrency 16 --reasoning-effort medium --max-tokens 16384
 
 questions_file: data/bullshit_bench/questions.v2.json
 

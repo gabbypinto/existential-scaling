@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Build data/v1/v1_clean.jsonl from a pinned revision of the HF logs dataset: one row per
+Build data/v1/v1_clean.jsonl from one revision of the HF logs dataset: one row per
 model x benchmark x prompt x question x sample, with exactly the fields in SPEC_FIELDS.
 Check the raw logs with verify_traces.py first; this script is run by hand afterwards.
 
-configs/v1_manifest.yaml gives the HF revision, the run_id of each dataset folder, the
+configs/v1_manifest.yaml gives the HF revision ("main" = the latest; a sha pins it; --revision
+overrides it), the run_id of each dataset folder, the
 model table (backend, quantization, tokenizer) and which cells are left out (excluded,
 or superseded by a re-run). Raw log files are only read.
 
@@ -15,7 +16,8 @@ or superseded by a re-run). Raw log files are only read.
   else "stop".
 
 Usage:
-  python scripts/normalize_traces.py          # pinned hf.revision -> data/v1/v1_clean.jsonl
+  python scripts/normalize_traces.py          # manifest hf.revision -> data/v1/v1_clean.jsonl
+  python scripts/normalize_traces.py --revision <sha>
   python scripts/normalize_traces.py --snapshot-dir /path/to/local/copy
 """
 import argparse
@@ -47,11 +49,14 @@ def load_manifest(path) -> dict:
     return yaml.safe_load(Path(path).read_text())
 
 
-def download_snapshot(manifest: dict) -> Path:
-    from huggingface_hub import snapshot_download
+def download_snapshot(manifest: dict, revision: str) -> tuple[Path, str]:
+    """The *.json files of one HF revision -> (path, sha); a branch name resolves to its current sha."""
+    from huggingface_hub import HfApi, snapshot_download
     hf = manifest["hf"]
-    return Path(snapshot_download(hf["repo"], repo_type=hf["repo_type"], revision=hf["revision"],
-                                  allow_patterns=["*.json"], max_workers=16))
+    sha = HfApi().repo_info(hf["repo"], repo_type=hf["repo_type"], revision=revision).sha
+    path = snapshot_download(hf["repo"], repo_type=hf["repo_type"], revision=sha,
+                             allow_patterns=["*.json"], max_workers=16)
+    return Path(path), sha
 
 
 # ----------------------------------------------------------------------------- which cells
@@ -184,7 +189,7 @@ def to_row(cell: dict, model: dict, judged: bool, cfg: dict, sample_idx: int, qk
     }
 
 
-def build(manifest: dict, root: Path, out_dir: Path, counter) -> dict:
+def build(manifest: dict, root: Path, out_dir: Path, counter, revision: str | None = None) -> dict:
     """Write v1_clean.jsonl and v1_build_info.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cells = find_cells(root, manifest)
@@ -213,7 +218,7 @@ def build(manifest: dict, root: Path, out_dir: Path, counter) -> dict:
                 print(f"  [{i}/{len(cells)}] {n_rows} rows, {time.time() - t0:.0f}s")
     tmp.replace(out_dir / "v1_clean.jsonl")
 
-    info = {"hf_repo": manifest["hf"]["repo"], "hf_revision": manifest["hf"]["revision"],
+    info = {"hf_repo": manifest["hf"]["repo"], "hf_revision": revision or manifest["hf"]["revision"],
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "n_cells": len(cells), "n_rows": n_rows,
             "left_out": [{"cell_id": k, "reason": v} for k, v in sorted(dropped.items())]}
     (out_dir / "v1_build_info.json").write_text(json.dumps(info, indent=2))
@@ -224,12 +229,18 @@ def build(manifest: dict, root: Path, out_dir: Path, counter) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
-    ap.add_argument("--snapshot-dir", help="local copy of the dataset (default: download the pinned revision)")
+    ap.add_argument("--revision", help="HF revision, branch or sha (default: the manifest's hf.revision)")
+    ap.add_argument("--snapshot-dir", help="local copy of the dataset (default: download the revision)")
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
     manifest = load_manifest(args.manifest)
-    root = Path(args.snapshot_dir) if args.snapshot_dir else download_snapshot(manifest)
-    build(manifest, root, Path(args.out_dir), TokenCounter())
+    revision = args.revision or manifest["hf"]["revision"]
+    if args.snapshot_dir:
+        root = Path(args.snapshot_dir)
+    else:
+        root, revision = download_snapshot(manifest, revision)
+        print(f"{manifest['hf']['repo']} revision {revision}")
+    build(manifest, root, Path(args.out_dir), TokenCounter(), revision)
     return 0
 
 

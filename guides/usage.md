@@ -17,95 +17,6 @@ bash scripts/sync_cluster.sh --host mlat_spark_01 --env-file .env.dgx_spark
 
 ## Scripts
 
-### `start_eval.sh`
-
-#### Description
-
-Run a single, specific benchmark
-
-#### Arguments
-
-```
---slot        slot number, corresponds to slot number in the .env file
---benchmark   benchmark name (required)
---limit N     only run first N problems
---follow      tail docker logs after launch
---timeout     seconds to wait for model ready (default: 600)
-```
-
-#### Benchmarks
-
-```
-aime24  aime25  gpqa  
-lcb  lcb_pro  piqa_global
-scicode  aa_omniscience  matharena_apex  
-global_mmlu_lite  mmlu  social_iqa
-```
-
-#### Usage
-
-```bash
-# Smoke test of 2 questions on GPQA Diamond
-bash scripts/start_eval.sh --benchmark gpqa --limit 2
-
-# Full run on slot 2
-bash scripts/start_eval.sh --slot 2 --benchmark aime24
-```
-
----
-
-### `run_all_benchmarks.sh`
-
-#### Description
-
-Run all benchmarks on one specified slot (defaults to slot 1) sequentially
-
-#### Arguments
-
-```
---slot N      slot to use from .env file
---skip list   benchmarks to skip
---limit N     only run first N problems per benchmark
---timeout     seconds to wait for model ready (default: 900)
-```
-
-#### Usage
-
-```bash
-# run all benchmarks on slot 3
-bash scripts/run_all_benchmarks.sh --slot 3
-
-# run all benchmarks on slot 1 but skip AIME 2024 and MMLU
-bash scripts/run_all_benchmarks.sh --skip aime24,mmlu
-```
-
----
-
-### `run_batch_job.sh`
-
-#### Description
-
-Launch a screen session for every slot/model in .env and then run every benchmark on that respective model in parallel
-
-#### Arguments
-
-```
---skip    benchmarks to skip
---slots   slot numbers to run (default: all slots with MODEL_N set)
-```
-
-#### Usage
-
-```bash
-# Runs all models specified in .env with all benchmarks
-bash scripts/run_batch_job.sh
-
-# Runs slots 1 and 3 while skipping LCB Pro and SciCode
-bash scripts/run_batch_job.sh --slots 1,3 --skip lcb_pro,scicode
-```
-
----
-
 ### `run_multiple_prompts.sh`
 
 #### Description
@@ -124,6 +35,15 @@ Logs land at `logs/{benchmark}/{model}/{prompt_key}/summary.json`.
 --timeout     seconds to wait for LLM service ready (default: 900)
 --env-file    path to env file
 --model       model config yaml
+```
+
+#### Benchmarks
+
+```
+aime24  aime25  gpqa  
+lcb  lcb_pro  piqa_global
+scicode  aa_omniscience  matharena_apex  
+global_mmlu_lite  mmlu  social_iqa
 ```
 
 #### Usage
@@ -158,36 +78,30 @@ bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3-4B,Qwen/Qwen3-8B --benchmarks
 
 ---
 
-### `convert_to_gguf.sh`
+### `grade_bullshit_bench.sh` — LLM judge for BullshitBench
 
 #### Description
 
-Downloads a .safetensors format model from HuggingFace and converts it ot GGUF using llama.cpp, defaults ot Q8_0 weight quantization.
+Scores every ungraded BullshitBench answer 0/1/2 with the upstream judge rubric (`src/grade_bullshit_bench.py`) and writes `score`, `judge_justification`, `judge_model` and `correct` (score 2) into the round files, then rebuilds each `summary.json`. Already graded rows are skipped, so a re-run only retries the rest. The judge is a llama.cpp slot (`--slot N`) or, with `--vllm`, the env file's `VLLM_*` block on the compose `vllm` service, stopped when done.
 
-Clones `llama.cpp` into `~/llama.cpp` automatically if not present.
+With `--hf` it downloads `bullshit_bench/` from the HF dataset into `logs/_judge/`, grades one model folder after another and uploads each as soon as it is graded (nothing is uploaded with `--limit` or `--dry-run`). Re-run the same command to resume.
 
-After conversion, add to `.env` via:
-```
-LOCAL_MODEL_1=/app/models/<family>/<model-name>-q8_0.gguf
-```
-
-#### Arguments
-
-```
---model    HuggingFace repo ID (required)
---family   subdir under models/ (qwen3.5 results in models/qwen3.5/<name>.gguf)
---quant    weight quant (default: q8_0)
---llama    path to llama.cpp repo (default: ~/llama.cpp)
-```
+The study judge is `nvidia/Qwen3.8-Flash-Next-NVFP4` on one DGX Spark with medium reasoning effort, settings in `.env.example.judge_spark`: vLLM 0.34 keeps its 48 GiB n-gram table on NVMe (`--engram-config '{"disk_offload":true}'`). Answers a tokenizer left byte-encoded (`ĠTheĠanswer`) are decoded for the judge only; the logs stay as they are.
 
 #### Usage
 
 ```bash
-# convert Qwen3.5 9B Base from safetensors to GGUF
-bash scripts/convert_to_gguf.sh --model Qwen/Qwen3.5-9B-Base --family qwen3.5
+# once, on the Mac: judge env file (git-ignored) from the template, with the Spark's name and token
+{ grep -E '^(COMPOSE_PROJECT_NAME|HF_TOKEN)=' .env.dgx_spark; grep -vE '^(COMPOSE_PROJECT_NAME|HF_TOKEN)=' .env.example.judge_spark; } > .env.judge_spark
+scp .env.judge_spark mlat_spark_02:~/existential-scaling/.env.judge
 
-# convert Gemma 4 E4B to GGUF at F16 quant
-bash scripts/convert_to_gguf.sh --model google/gemma-4-E4B-it --family gemma4 --quant f16
+# on the Spark
+J="--vllm --env-file .env.judge --hf --concurrency 16 --reasoning-effort medium --max-tokens 16384 --timeout 1800"
+bash scripts/grade_bullshit_bench.sh $J --dry-run      # download from HF, list what would be graded
+bash scripts/grade_bullshit_bench.sh $J                # judge all models, upload each (run it in screen)
+
+# llama.cpp judge in slot 4 on the local logs/bullshit_bench
+bash scripts/grade_bullshit_bench.sh --slot 4 --no-think
 ```
 
 ---
@@ -214,6 +128,68 @@ bash scripts/upload_logs.sh --root logs_new --benchmarks gpqa --path-in-repo leg
 bash scripts/upload_logs.sh --root logs --path-in-repo legacy/logs -m "Old logs/ folder, moved to legacy/logs"
 
 ```
+
+---
+
+### `sync_overleaf.sh` — push paper tables and numbers to Overleaf
+
+Scripts that produce paper results write straight into `data/` of the local Overleaf clone, `.overleaf/` (gitignored): `tables/`, `plots/` and `logs/` from `scripts/build_paper_tables.py` (next section), `appendix/` from `scripts/backend_parity.py`. Tables come with `*_numbers.tex` files of `\newcommand` macros that the prose cites instead of typed numbers. `sync_overleaf.sh --pull` clones or updates the clone (do it before generating); `sync_overleaf.sh` then commits `data/` and pushes it over Overleaf's Git integration, rebased onto any prose edits made meanwhile. Nothing outside `data/` is committed. Never edit `data/` in Overleaf; the scripts overwrite it.
+
+One-time setup:
+1. Overleaf → Account Settings → Git Integration → generate a token. The project owner's paid plan covers collaborators.
+2. Overleaf project → Menu → Git: copy the clone URL, then `export OVERLEAF_GIT_URL=https://git.overleaf.com/<project-id>` in `~/.zshrc`.
+3. On the first `--pull`, git asks for a username (`git`) and a password (the token). The macOS keychain remembers them.
+4. In the Overleaf `template.tex` preamble, add `\input{data/appendix/backend_parity_numbers}` and `\input{data/tables/results_numbers}`. Put tables in with `\input{data/appendix/backend_parity_table}`, `\input{data/tables/accuracy_table}`, and so on.
+
+```bash
+bash scripts/sync_overleaf.sh --pull      # clone/update .overleaf/ first
+python scripts/backend_parity.py --logs-dir data/parity_logs --a <llama.cpp folder> --b <vllm folder> --benchmarks social_iqa aa_omniscience
+bash scripts/sync_overleaf.sh --dry-run   # list what changed under .overleaf/data/
+bash scripts/sync_overleaf.sh             # commit .overleaf/data/ and push
+```
+
+---
+
+### `paper_pipeline.sh` — paper numbers: v1 → tables → Overleaf
+
+Every number in the paper comes from `data/v1/v1_clean.jsonl`, rebuilt each run from the latest raw logs on HF. `bash scripts/paper_pipeline.sh`:
+
+1. updates the Overleaf clone (`sync_overleaf.sh --pull`);
+2. resolves the manifest's `hf.revision` (`main` = the latest; put a sha there to pin it) to one sha, used by every step below;
+3. checks the raw logs at that sha (`verify_traces.py`; stops on hard issues, report in `data/verify/`);
+4. builds v1 from that sha (`normalize_traces.py`, about a minute; the sha goes into `v1_build_info.json` and the `stats.txt` header) and checks it (`check_v1.py`);
+5. builds the tables into `.overleaf/data/` (`build_paper_tables.py`) and pushes them to Overleaf (`sync_overleaf.sh`).
+
+Nothing goes to HF unless you ask: `--publish` uploads `data/v1` to `v1/` in the logs repo after everything else (slow: 2.2 GB), `--publish-only` just uploads the local v1.
+
+```bash
+bash scripts/paper_pipeline.sh                 # latest raw logs -> verify -> v1 -> tables -> Overleaf
+bash scripts/paper_pipeline.sh --dry-run       # leave the new files in .overleaf/data/, don't push
+bash scripts/paper_pipeline.sh --publish       # the same, then upload data/v1 (HF_TOKEN with write access)
+bash scripts/paper_pipeline.sh --publish-only  # only upload the local data/v1
+PYTHON=.venv/bin/python bash scripts/paper_pipeline.sh   # another interpreter (default python3)
+```
+
+The same steps by hand:
+
+```bash
+bash scripts/sync_overleaf.sh --pull
+python scripts/verify_traces.py --revision <sha>      # default: the latest; prints the sha
+python scripts/normalize_traces.py --revision <sha>   # default: the manifest's hf.revision
+python scripts/check_v1.py
+python scripts/build_paper_tables.py
+bash scripts/sync_overleaf.sh --dry-run && bash scripts/sync_overleaf.sh
+```
+
+`build_paper_tables.py` writes to `.overleaf/data/`:
+
+| Folder | Files |
+|---|---|
+| `plots/` | `acc_`, `tok_`, `think_<benchmark>.dat`, `tok_norm.dat`, `think_norm.dat`. `x` is the prompt index; one column per model (`qwen3_5_4b`, `deepseek_r1_distill_qwen_7b`, ...) for `\addmodels` |
+| `logs/` | `stats.txt`: the `prompt_stats.py` report, every prompt against Baseline |
+| `tables/` | `accuracy_table` (`tab:accuracy-raw`), `aime_table` (`tab:aime`: pass@1 with 95% bootstrap CI, pass@10), `pearson_table` (`tab:pearson`), `mean_rank_table` (`tab:mean_rank`), `prompt_comparison_table` (`tab:prompt_comparison`), `token_caps_table` (`tab:token-caps`), and `results_numbers.tex` with the `\Friedman...` and `\Cap...` macros |
+
+It stops with a list (exit 1) if a row breaks the token caps in `configs/model.yaml`: thinking over the budget + 40, output over `max_tokens_configured`, or output at the cap without `hit_token_cap`. Leave those cells out with `exclude_cells` in the manifest and rerun the pipeline, or re-run them. After writing, it checks every accuracy cell against its `.dat` value. Judged benchmarks (BullshitBench) are in the accuracy and Pearson tables only (clear rate; `--` until every row of a cell is graded), not in the tests or the `.dat` files; use `prompt_stats.py bullshit` for their own statistics.
 
 <!-- ---
 
@@ -245,22 +221,6 @@ Output structure:
   }
 }
 ``` -->
-
-<!-- ---
-
-### `test_benchmark_load.py` — verify a benchmark dataset loads correctly
-
-Loads a benchmark locally and prints the first question. Optionally runs a few questions against a running local server.
-
-```bash
-# Just test dataset loading (no server needed)
-python scripts/test_benchmark_load.py --benchmark lcb_pro
-
-# Load + run 2 questions against a local server on port 20003
-python scripts/test_benchmark_load.py --benchmark aa_omniscience --limit 2 --port 20003
-```
-
---- -->
 
 ---
 

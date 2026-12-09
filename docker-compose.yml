@@ -6,7 +6,7 @@ services:
   # then cached in ~/.cache/huggingface for subsequent runs.
   # Configure via .env: MODEL_N/PORT_N/GPU_IDS_N/GPU_LABEL_N
   #
-  # For locally-converted GGUFs (run_model_list.sh sets this automatically):
+  # For a local GGUF file:
   #   LOCAL_MODEL_N=/app/models/file.gguf
   #
   # Reproducibility (see scripts/check_engine_parity.py):
@@ -285,7 +285,7 @@ services:
               capabilities: [gpu]
 
   # ---------------------------------------------------------------------------
-  # Eval runner — used by start_eval.sh via `docker compose run eval`.
+  # Eval runner — used by the scripts/*.sh runners via `docker compose run eval`.
   # ---------------------------------------------------------------------------
 
   eval:
@@ -303,7 +303,7 @@ services:
       - pip-cache:/root/.cache/pip
       - ~/.cache/huggingface:/root/.cache/huggingface
     working_dir: /app/src
-    command: 'echo "Use: bash scripts/start_eval.sh --benchmark <name>"'
+    command: 'echo "Use: bash scripts/run_vllm_sweep.sh or scripts/run_multiple_prompts.sh"'
 
 volumes:
   pip-cache:

@@ -7,7 +7,7 @@ boundaries. Results use the same layout as run_eval.py:
 
     logs/{benchmark}/{model}/{prompt}/round-N_results.json + summary.json
 
-so extract_metrics.py, regrade.py and prompt_stats.py work unchanged. A (benchmark,
+so extract_metrics.py and prompt_stats.py work unchanged. A (benchmark,
 prompt) pair that already has a summary.json is skipped unless --overwrite, so an
 interrupted sweep resumes by re-running the same command.
 

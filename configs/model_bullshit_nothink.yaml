@@ -1,0 +1,19 @@
+# configs/model_bullshit.yaml for models with no thinking mode (Gemma 3): same BullshitBench
+# protocol (temperature 0, vLLM's own sampler), thinking off.
+# Use with: bash scripts/run_vllm_sweep.sh --model-cfg model_bullshit_nothink ...
+
+context_window: 32768
+
+enable_thinking: false
+thinking_budget: 15000
+enforce_thinking_budget: true
+max_output_tokens: 10000
+
+sampler_semantics: vllm
+
+thinking_temp: 0.0
+nonthinking_temp: 0.0
+top_p: 0.95
+top_k: 20
+presence_penalty: 1.5
+repetition_penalty: 1.0

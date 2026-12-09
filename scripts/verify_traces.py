@@ -2,13 +2,15 @@
 """
 Check the raw eval logs: the HF logs dataset (default: its latest revision) or a local logs
 folder with the same layout. Run this first; normalize_traces.py builds data/v1/v1_clean.jsonl
-afterwards, by hand, from the revision you pin in configs/v1_manifest.yaml.
+afterwards from the same revision (paper_pipeline.sh runs both on one sha).
 
-Every folder with round-N_results.json files is checked, legacy/logs_new/ included. Skipped:
-_smoke/ (smoke tests) and legacy/logs/ (pre-study archive in an older layout with no prompt
-folders and other benchmark names; not used by the analysis). A folder is <location><benchmark>/<model>/<prompt>/, where location is
-"" or e.g. "legacy/logs_new/"; each location is checked on its own and issues show the full
-path. From the manifest only benchmarks, prompts, prompt_aliases, models and checks are used.
+Every folder with round-N_results.json files is checked. Skipped: _smoke/ (smoke tests),
+legacy/logs/ (pre-study archive in an older layout with no prompt folders and other benchmark
+names; not used by the analysis) and, unless --include-legacy is given, legacy/logs_new/ (the
+phase-1 logs; the cells v1 keeps from them were copied to the top level). A folder is
+<location><benchmark>/<model>/<prompt>/, where location is "" or e.g. "legacy/logs_new/"; each
+location is checked on its own and issues show the full path. From the manifest only
+benchmarks, prompts, prompt_aliases, models and checks are used.
 
 The point: every question of every run has its full raw trace stored, so later analysis can
 work from the saved logs without re-running inference. "Stored" means present in the log
@@ -45,7 +47,8 @@ Prints a short summary (one line per model, hard issues with a few examples, the
 writes the full verify_report.md (with a per model x benchmark table) and rerun_list.csv to --out-dir.
 
 Usage:
-  python scripts/verify_traces.py                                  # latest HF revision, everything
+  python scripts/verify_traces.py                                  # latest HF revision, all but legacy
+  python scripts/verify_traces.py --include-legacy                 # also legacy/logs_new/
   python scripts/verify_traces.py --models 'gemma-*' --benchmarks gpqa aime25
   python scripts/verify_traces.py --revision <sha>
   python scripts/verify_traces.py --logs-dir logs --models qwen3.5-9b-fp8-dynamic-v100
@@ -68,16 +71,19 @@ DEFAULT_OUT = ROOT / "data" / "verify"
 ROUND_RE = re.compile(r"round-(\d+)_results\.json$")
 QKEY_RE = re.compile(r"question_(\d+)$")
 SKIP = [("_smoke",), ("legacy", "logs")]   # path prefixes not checked (see the docstring)
+LEGACY = ("legacy", "logs_new")            # checked only with --include-legacy
 
 
-def download(manifest: dict, revision: str, models: list | None, benchmarks: list | None) -> tuple[Path, str]:
+def download(manifest: dict, revision: str, models: list | None, benchmarks: list | None,
+             include_legacy: bool = False) -> tuple[Path, str]:
     """The *.json files of one HF revision (only the matching folders when filtered) -> (path, sha)."""
     from huggingface_hub import HfApi, snapshot_download
     hf = manifest["hf"]
     sha = HfApi().repo_info(hf["repo"], repo_type=hf["repo_type"], revision=revision).sha
     patterns = [f"*{b}/{m}/*.json" for b in benchmarks or ["*"] for m in models or ["*"]]
-    path = snapshot_download(hf["repo"], repo_type=hf["repo_type"], revision=sha,
-                             allow_patterns=patterns, max_workers=16)
+    path = snapshot_download(hf["repo"], repo_type=hf["repo_type"], revision=sha, allow_patterns=patterns,
+                             ignore_patterns=None if include_legacy else ["/".join(LEGACY) + "/*"],
+                             max_workers=16)
     return Path(path), sha
 
 
@@ -104,15 +110,18 @@ class TokenCounter:
         return out
 
 
-def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: list | None) -> list[dict]:
-    """Every <location><benchmark>/<model>/<prompt>/ folder with round files, except SKIP."""
+def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: list | None,
+                 include_legacy: bool = False) -> list[dict]:
+    """Every <location><benchmark>/<model>/<prompt>/ folder with round files, except SKIP (and
+    LEGACY unless include_legacy)."""
+    skip = SKIP if include_legacy else SKIP + [LEGACY]
     by_dir: dict[Path, list[Path]] = {}
     for f in root.rglob("round-*_results.json"):
         by_dir.setdefault(f.parent, []).append(f)
     folders = []
     for d, files in sorted(by_dir.items()):
         parts = d.relative_to(root).parts
-        if len(parts) < 3 or any(parts[:len(x)] == x for x in SKIP):
+        if len(parts) < 3 or any(parts[:len(x)] == x for x in skip):
             continue
         *loc, benchmark, model, prompt = parts
         if (benchmarks and benchmark not in benchmarks) or (models and not any(fnmatchcase(model, m) for m in models)):
@@ -127,14 +136,15 @@ REVIEW_CHECKS = {"token_sum", "think_tag_in_answer"}
 
 
 def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | None = None,
-           benchmarks: list | None = None, source: str | None = None) -> tuple[list[dict], dict]:
+           benchmarks: list | None = None, source: str | None = None,
+           include_legacy: bool = False) -> tuple[list[dict], dict]:
     """Returns the issues (hard and review) and the per model x benchmark summary, and writes
     the report and rerun list."""
     checks = manifest["checks"]
     benches = manifest["benchmarks"]
     prompts = set(manifest["prompts"])
     known = manifest["models"]
-    folders = find_folders(root, manifest.get("prompt_aliases", {}), models, benchmarks)
+    folders = find_folders(root, manifest.get("prompt_aliases", {}), models, benchmarks, include_legacy)
     print(f"Checking {source or root}: {len(folders)} prompt folders")
 
     issues = []
@@ -344,6 +354,8 @@ def main() -> int:
     ap.add_argument("--revision", default="main", help="HF revision to check (default: the latest)")
     ap.add_argument("--models", nargs="*", help="model folder names, globs ok (e.g. 'gemma-*')")
     ap.add_argument("--benchmarks", nargs="*", help="only these benchmarks")
+    ap.add_argument("--include-legacy", action="store_true",
+                    help="also check legacy/logs_new/ (the phase-1 logs; skipped by default)")
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
     split = lambda xs: [x for a in xs for x in a.split(",") if x] if xs else None  # noqa: E731  (a,b or a b)
@@ -353,10 +365,11 @@ def main() -> int:
     if args.logs_dir:
         root, source = Path(args.logs_dir), args.logs_dir
     else:
-        root, sha = download(manifest, args.revision, models, benchmarks)
+        root, sha = download(manifest, args.revision, models, benchmarks, args.include_legacy)
         source = f"{manifest['hf']['repo']} revision {sha}"
     out_dir = Path(args.out_dir)
-    issues, summary = verify(manifest, root, out_dir, TokenCounter(), models, benchmarks, source)
+    issues, summary = verify(manifest, root, out_dir, TokenCounter(), models, benchmarks, source,
+                             args.include_legacy)
     print_summary(issues, summary, out_dir / "verify_report.md")
     return 1 if any(i["action"] == "rerun" for i in issues) else 0
 

@@ -214,6 +214,12 @@ def run_aggregate(args) -> None:
     df = filter_rows(df, args).dropna(subset=["tokens"])
     if df.empty:
         raise SystemExit("no rows left after filtering")
+    aggregate(df, norm_prompt(args.reference), Path(args.dat_dir) if args.dat_dir else None)
+
+
+def aggregate(df: pd.DataFrame, ref: str, dat_dir: Path | None = None) -> dict:
+    """Tests on one row per (model, benchmark, prompt) with accuracy, tokens and thinking columns.
+    Prints the report and returns its numbers (used by scripts/build_paper_tables.py)."""
     df["thinking"] = pd.to_numeric(df["thinking"], errors="coerce")
     df["answer"] = df.tokens - df.thinking
 
@@ -228,22 +234,24 @@ def run_aggregate(args) -> None:
     tok_c = tok.loc[complete]
     acc_c = acc.loc[complete]
     n = len(tok_c)
-    ref = norm_prompt(args.reference)
 
     print(f"prompts ({len(prompts)}): {', '.join(prompts)}")
     print(f"cells (model x benchmark) with every prompt: {n}" + (f"  [dropped {dropped} incomplete]" if dropped else ""))
     if n < 2:
         raise SystemExit("need at least 2 complete cells for the tests")
+    res = {"prompts": prompts, "n": n, "acc": acc_c, "friedman": {}}
 
     print("\n== Friedman across prompts (blocks = model x benchmark) ==")
     f = stats.friedmanchisquare(*[tok_c[p].values for p in prompts])
+    res["friedman"]["output tokens"] = (f.statistic, f.pvalue, n)
     print(f"  output tokens : chi2 = {f.statistic:6.2f}  p = {fmt_p(f.pvalue)}")
     acc_ok = acc_c.dropna()
     if len(acc_ok) >= 2:
         f = stats.friedmanchisquare(*[acc_ok[p].values for p in prompts])
+        res["friedman"]["accuracy"] = (f.statistic, f.pvalue, len(acc_ok))
         print(f"  accuracy      : chi2 = {f.statistic:6.2f}  p = {fmt_p(f.pvalue)}  (n = {len(acc_ok)})")
 
-    token_tests(tok_c, acc_ok, prompts, ref, "output tokens")
+    res["output tokens"] = token_tests(tok_c, acc_ok, prompts, ref, "output tokens")
 
     # same tests on thinking tokens and on the non-thinking part of the output
     think_c = None
@@ -257,29 +265,34 @@ def run_aggregate(args) -> None:
             continue
         print(f"cells with every prompt: {len(mat)}")
         f = stats.friedmanchisquare(*[mat[p].values for p in prompts])
+        res["friedman"][label] = (f.statistic, f.pvalue, len(mat))
         print(f"\n== Friedman across prompts ==\n  {label} : chi2 = {f.statistic:6.2f}  p = {fmt_p(f.pvalue)}")
         if col == "thinking":
             think_c = mat
             share = (mat / tok.loc[mat.index].replace(0, np.nan)).mean()
             print("\n== mean thinking share (thinking / output) per prompt ==")
             print("  " + "  ".join(f"{p} {100 * share[p]:.0f}%" for p in prompts))
-        token_tests(mat, acc.loc[mat.index].dropna(), prompts, ref, label)
+        res[label] = token_tests(mat, acc.loc[mat.index].dropna(), prompts, ref, label)
 
-    if args.dat_dir:
-        write_dat(Path(args.dat_dir), tok_c, acc_c, prompts, think_c)
+    if dat_dir:
+        write_dat(dat_dir, tok_c, acc_c, prompts, think_c)
+    return res
 
 
-def token_tests(mat: pd.DataFrame, acc_ok: pd.DataFrame, prompts: list[str], ref: str, label: str) -> None:
-    """Rank, reference-prompt, largest-gap and accuracy-correlation tests on one token metric."""
+def token_tests(mat: pd.DataFrame, acc_ok: pd.DataFrame, prompts: list[str], ref: str, label: str) -> dict:
+    """Rank, reference-prompt, largest-gap and accuracy-correlation tests on one token metric.
+    Prints them and returns ranks, below (k, n, p), vs_ref rows and pearson {cell: (r, p) or None}."""
     n = len(mat)
     print("\n== mean rank per prompt (1 = fewest tokens) ==")
     ranks = mat.rank(axis=1).mean()
     print("  " + "  ".join(f"{p} {ranks[p]:.2f}" for p in prompts))
+    out = {"ranks": ranks, "below": None, "vs_ref": [], "pearson": {}}
 
     if ref in prompts:
         others = [p for p in prompts if p != ref]
         below = int((mat[ref] < mat[prompts].mean(axis=1)).sum())
         p_below = stats.binomtest(below, n, 0.5).pvalue
+        out["below"] = (below, n, p_below)
         print(f"\n== {ref} vs cell average ==")
         print(f"  {ref} below its cell's average in {below}/{n} cells  (sign test p = {fmt_p(p_below)})")
 
@@ -291,6 +304,8 @@ def token_tests(mat: pd.DataFrame, acc_ok: pd.DataFrame, prompts: list[str], ref
         print(f"  {'prompt':<18} {'%diff':>7} {ref+'<':>9} {'sign p':>7} {'Holm':>6} {'Wilcox p':>9} {'Holm':>6}")
         for p, s, sh, w, wh in zip(others, sg, sg_h, wx, wx_h):
             pct = 100 * (mat[ref] / mat[p].replace(0, np.nan) - 1).mean()
+            out["vs_ref"].append({"prompt": p, "pct": pct, "k": s[0], "n": s[1],
+                                  "sign_p": s[2], "sign_holm": sh, "wx_p": w, "wx_holm": wh})
             print(f"  {p:<18} {pct:>+6.0f}% {s[0]:>4}/{s[1]:<4} {fmt_p(s[2]):>7} {fmt_p(sh):>6} {fmt_p(w):>9} {fmt_p(wh):>6}")
     else:
         print(f"\n(reference prompt {ref!r} not present; skipping reference comparisons)")
@@ -304,12 +319,20 @@ def token_tests(mat: pd.DataFrame, acc_ok: pd.DataFrame, prompts: list[str], ref
 
     print(f"\n== Pearson r({label}, accuracy) across prompts, per cell ==")
     for idx in acc_ok.index:
-        x, y = mat.loc[idx], acc_ok.loc[idx]
-        if x.std() == 0 or y.std() == 0:
+        out["pearson"][idx] = rp = pearson_cell(mat.loc[idx], acc_ok.loc[idx])
+        if rp is None:
             print(f"  {idx[0]:<40} {idx[1]:<20}   n/a (no variance)")
-            continue
-        r = stats.pearsonr(x, y)
-        print(f"  {idx[0]:<40} {idx[1]:<20} r = {r.statistic:+.2f}  p = {fmt_p(r.pvalue)}")
+        else:
+            print(f"  {idx[0]:<40} {idx[1]:<20} r = {rp[0]:+.2f}  p = {fmt_p(rp[1])}")
+    return out
+
+
+def pearson_cell(x, y) -> tuple[float, float] | None:
+    """Pearson (r, p) of one cell's token metric against its accuracy across prompts; None if either is constant."""
+    if np.std(x) == 0 or np.std(y) == 0:
+        return None
+    r = stats.pearsonr(x, y)
+    return r.statistic, r.pvalue
 
 
 def write_dat(out: Path, tok: pd.DataFrame, acc: pd.DataFrame, prompts: list[str],
