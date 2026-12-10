@@ -24,8 +24,8 @@ different benchmarks (each model x benchmark block is one run).
 
 Checks, each exits 1 with a list:
   before writing  every row is within the token caps of --model-config (thinking budget plus the
-                  manifest's token tolerance, max_tokens_configured, the output cap), and a row at
-                  the output cap has hit_token_cap true
+                  manifest's token tolerance max(abs, rel x budget), max_tokens_configured, the output
+                  cap), and a row at the output cap has hit_token_cap true
   after writing   every acc_*.dat value equals its accuracy_table.tex cell and AIME pass@1 to 4 decimals,
                   and every block in the tests has its .dat values
 
@@ -363,7 +363,10 @@ def main() -> int:
     cfg = yaml.safe_load(args.model_config.read_text())
     caps = {"thinking": cfg["thinking_budget"], "answer": cfg["max_output_tokens"], "context": cfg["context_window"]}
     df = load_v1(args.v1, manifest)
-    problems = clashes(df) + cap_problems(df, caps, manifest["checks"]["token_sum_abs_tolerance"])
+    # the manifest's token tolerance, max(abs, rel x budget): re-counting thinking text can exceed what was generated
+    chk = manifest["checks"]
+    tol = max(chk["token_sum_abs_tolerance"], round(chk["token_sum_rel_tolerance"] * caps["thinking"]))
+    problems = clashes(df) + cap_problems(df, caps, tol)
     if problems:
         print(f"{args.v1} breaks the documented setup ({args.model_config.name}). Leave these cells out "
               "(manifest exclude_cells, then rerun paper_pipeline.sh) or re-run them:", file=sys.stderr)

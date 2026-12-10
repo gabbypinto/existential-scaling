@@ -23,7 +23,7 @@ MANIFEST = {
                    "bullshit_bench": {"questions": 2, "samples": 1, "judged": True}},
     "prompts": PROMPTS,
     "models": {"qwen3-4b-gguf": {"base_model": "qwen3-4b"}, "qwen3-8b-fp8": {"base_model": "qwen3-8b"}},
-    "checks": {"token_sum_abs_tolerance": 40},
+    "checks": {"token_sum_abs_tolerance": 40, "token_sum_rel_tolerance": 0.005},
 }
 MODEL_CONFIG = {"context_window": 32768, "thinking_budget": 15000, "max_output_tokens": 10000}
 
@@ -118,10 +118,10 @@ class TestBuildPaperTables(unittest.TestCase):
 
     def test_over_cap_fails_and_lists_cell(self):
         rows = synthetic_rows()
-        rows[0] |= {"thinking_tokens": 15041}
+        rows[0] |= {"thinking_tokens": 15076}   # tolerance max(40, 0.005 x 15000) = 75
         r = self.build(rows)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("qwen3-4b-gguf / aime24: 1 rows think more than 15000 + 40 tokens", r.stderr)
+        self.assertIn("qwen3-4b-gguf / aime24: 1 rows think more than 15000 + 75 tokens", r.stderr)
         self.assertFalse(self.out.exists())
 
     def test_cap_problems(self):
