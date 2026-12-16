@@ -1,8 +1,6 @@
 import argparse
-from pathlib import Path
 import sys
-import yaml
-from eval_base import load_config, run_eval
+from eval_base import SYSTEM_SET, load_config, load_prompt_set, prompt_sets, run_eval
 from benchmarks import REGISTRY
 
 
@@ -11,8 +9,8 @@ def main():
     parser.add_argument("--model", required=True, help="Path to model config YAML")
     parser.add_argument("--benchmark", required=True, help="Path to benchmark config YAML")
     parser.add_argument("--limit", type=int, default=None, help="Only run the first N problems (smoke test)")
-    parser.add_argument("--prompt-key", default="", help="Key to look up in --prompts-file")
-    parser.add_argument("--prompts-file", default=str(Path(__file__).resolve().parent.parent / "configs" / "prompts.yaml"), help="YAML file of system prompt variants")
+    parser.add_argument("--prompt-set", default=SYSTEM_SET, choices=prompt_sets(), help="Prompt set: configs/prompts/<set>/*.txt (default: system)")
+    parser.add_argument("--prompt-key", default="", help="Prompt in --prompt-set (file name without .txt)")
     parser.add_argument("--log-dir", default=None, help="Override the auto-computed log directory")
     parser.add_argument("--num-rounds", type=int, default=None, help="Rounds per problem for pass@k (overrides benchmark YAML)")
     args = parser.parse_args()
@@ -23,13 +21,12 @@ def main():
     cfg = {**model_cfg, **bench_cfg}
 
     if args.prompt_key:
-        try:
-            with open(args.prompts_file) as f:
-                prompts = yaml.safe_load(f)
-            cfg["system_prompt"] = prompts.get(args.prompt_key, "")
-            cfg["prompt_key"] = args.prompt_key
-        except FileNotFoundError:
-            print(f"WARNING: prompts file not found: {args.prompts_file}")
+        prompts = load_prompt_set(args.prompt_set)
+        if args.prompt_key not in prompts:
+            print(f"ERROR: prompt {args.prompt_key!r} not in prompt set {args.prompt_set!r} (it has: {', '.join(prompts)})")
+            sys.exit(1)
+        cfg["system_prompt"] = prompts[args.prompt_key]
+        cfg["prompt_key"] = args.prompt_key
 
     if args.log_dir:
         cfg["log_dir"] = args.log_dir

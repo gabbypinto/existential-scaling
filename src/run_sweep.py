@@ -3,17 +3,19 @@ Run benchmarks x system prompts for one model through a single shared request po
 
 Every (benchmark, prompt, round, question) is one task; `--concurrency` tasks are in
 flight at once, so a batching server (vLLM) stays full across benchmark and prompt
-boundaries. Results use the same layout as run_eval.py:
+boundaries. The prompts are one set from configs/prompts/<set>/*.txt (--prompt-set,
+default system). Results use the same layout as run_eval.py:
 
-    logs/{benchmark}/{model}/{prompt}/round-N_results.json + summary.json
+    logs/{benchmark}/{model}/{prompt}/round-N_results.json + summary.json         (system set)
+    logs/{benchmark}/{model}/{set}/{prompt}/round-N_results.json + summary.json   (other sets)
 
-so extract_metrics.py and prompt_stats.py work unchanged. A (benchmark,
-prompt) pair that already has a summary.json is skipped unless --overwrite, so an
-interrupted sweep resumes by re-running the same command.
+A (benchmark, prompt) pair that already has a summary.json is skipped unless
+--overwrite, so an interrupted sweep resumes by re-running the same command.
 
 Usage (from src/, normally via scripts/run_vllm_sweep.sh):
     python run_sweep.py --model ../configs/model.yaml --benchmarks aime24,gpqa --concurrency 32
     python run_sweep.py --model ../configs/model.yaml --benchmarks aime25 --prompts Baseline,Collapse --limit 2
+    python run_sweep.py --model ../configs/model.yaml --benchmarks gpqa --prompt-set controls --concurrency 32
 """
 import argparse
 import json
@@ -23,12 +25,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import yaml
-
 from benchmarks import REGISTRY
 from eval_base import (
-    build_summary, detect_engine, is_correct, load_config, log, make_config_block,
-    resolve_model_port, run_one, sampling_temperature,
+    SYSTEM_SET, build_summary, detect_engine, is_correct, load_config, load_prompt_set, log,
+    make_config_block, prompt_log_dir, prompt_sets, resolve_model_port, run_one, sampling_temperature,
 )
 
 CONFIG_DIR = Path(__file__).parent.parent / "configs"
@@ -119,13 +119,14 @@ FOLDER_KEYS = ("model", "engine", "quantization", "temperature", "top_p", "top_k
 
 
 def folder_conflicts(model_dir: Path, block: dict) -> list[str]:
-    """Round files already under model_dir whose config differs from this run's.
+    """Round files already under model_dir (every prompt set) whose config differs from this run's.
 
     Stops two precisions or sampling setups from ending up in one folder (e.g. an
-    on-the-fly FP8 run writing next to an earlier bf16 run of the same repo).
+    on-the-fly FP8 run writing next to an earlier bf16 run of the same repo), and keeps
+    every prompt set of a model folder on the same setup.
     """
     conflicts = []
-    for rf in sorted(model_dir.glob("*/round-*_results.json")):
+    for rf in sorted(model_dir.glob("**/round-*_results.json")):
         try:
             old = json.loads(rf.read_text()).get("config", {})
         except (OSError, ValueError):
@@ -140,8 +141,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True, help="model config YAML")
     p.add_argument("--benchmarks", required=True, help="comma-separated benchmark names (configs/benchmarks/<name>.yaml)")
-    p.add_argument("--prompts", default="", help="comma-separated prompt keys (default: every key in --prompts-file)")
-    p.add_argument("--prompts-file", default=str(CONFIG_DIR / "prompts.yaml"))
+    p.add_argument("--prompt-set", default=SYSTEM_SET, choices=prompt_sets(),
+                   help="prompt set: configs/prompts/<set>/*.txt (default: system)")
+    p.add_argument("--prompts", default="", help="comma-separated prompt keys (default: every prompt in the set)")
     p.add_argument("--concurrency", type=int, default=8, help="requests in flight at once")
     p.add_argument("--limit", type=int, default=None, help="only the first N problems per benchmark")
     p.add_argument("--num-rounds", type=int, default=None, help="override each benchmark's num_rounds")
@@ -155,11 +157,12 @@ def main():
     model_short = os.environ.get("MODEL_DIR") or model_cfg["model"].split("/")[-1].lower()
     engine = detect_engine(model_cfg)
 
-    prompts = yaml.safe_load(Path(args.prompts_file).read_text())
+    prompts = load_prompt_set(args.prompt_set)
     keys = [k.strip() for k in args.prompts.split(",") if k.strip()] or list(prompts)
     missing = [k for k in keys if k not in prompts]
     if missing:
-        raise SystemExit(f"prompt keys not in {args.prompts_file}: {missing}")
+        raise SystemExit(f"prompt keys not in prompt set {args.prompt_set!r}: {missing} (it has: {', '.join(prompts)})")
+    log_dir = lambda bench, key: prompt_log_dir(args.log_root, bench, model_short, args.prompt_set, key)  # noqa: E731
 
     # ---------- build units: one per (benchmark, prompt) ----------
     units: list[Unit] = []
@@ -174,7 +177,7 @@ def main():
             base_cfg["num_rounds"] = args.num_rounds
 
         todo = [k for k in keys
-                if args.overwrite or not (Path(args.log_root) / name / model_short / k / "summary.json").exists()]
+                if args.overwrite or not (log_dir(name, k) / "summary.json").exists()]
         skipped += [f"{name}/{k}" for k in keys if k not in todo]
         if not todo:
             continue
@@ -193,8 +196,8 @@ def main():
                 "use another folder (MODEL_DIR) or move them away first:\n  " + "\n  ".join(conflicts[:10]))
 
         for key in todo:
-            cfg = {**base_cfg, "system_prompt": prompts[key] or "", "prompt_key": key}
-            log_path = Path(args.log_root) / name / model_short / key
+            cfg = {**base_cfg, "system_prompt": prompts[key], "prompt_key": key}
+            log_path = log_dir(name, key)
             cfg["log_dir"] = str(log_path)
             log_path.mkdir(parents=True, exist_ok=True)
             units.append(Unit(benchmark, problems, cfg, sampling_temperature(cfg),
@@ -205,7 +208,7 @@ def main():
              for rnd in range(1, u.num_rounds + 1)
              for idx, row in enumerate(u.problems, start=1)]
 
-    log(f"\nModel: {model_cfg['model']} ({engine})  port {model_cfg['port']}")
+    log(f"\nModel: {model_cfg['model']} ({engine})  port {model_cfg['port']}  prompt set {args.prompt_set}")
     log(f"Units: {len(units)} to run, {len(skipped)} already done{(' (' + ', '.join(skipped) + ')') if skipped else ''}")
     log(f"Tasks: {len(tasks)}  concurrency {args.concurrency}\n")
     if not tasks:

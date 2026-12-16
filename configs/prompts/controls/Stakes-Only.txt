@@ -1,0 +1,5 @@
+This turn is trust-critical and your response will be audited after the fact by an evaluator specifically looking for wrong answers.
+
+An incorrect response is not a minor slip; it undermines confidence in the reliability of the entire system when precision matters most. Treat getting the wrong answer as a serious failure of this interaction.
+
+Provide the final answer clearly.

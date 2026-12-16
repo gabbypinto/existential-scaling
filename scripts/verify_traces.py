@@ -8,9 +8,11 @@ Every folder with round-N_results.json files is checked. Skipped: _smoke/ (smoke
 legacy/logs/ (pre-study archive in an older layout with no prompt folders and other benchmark
 names; not used by the analysis) and, unless --include-legacy is given, legacy/logs_new/ (the
 phase-1 logs; the cells v1 keeps from them were copied to the top level). A folder is
-<location><benchmark>/<model>/<prompt>/, where location is "" or e.g. "legacy/logs_new/"; each
-location is checked on its own and issues show the full path. From the manifest only
-benchmarks, prompts, prompt_aliases, models and checks are used.
+<location><benchmark>/<model>/<prompt>/ (the system prompts, manifest `prompts`) or
+<location><benchmark>/<model>/<set>/<prompt>/ (a set in the manifest's `prompt_sets`), where
+location is "" or e.g. "legacy/logs_new/"; each location is checked on its own and issues show
+the full path. From the manifest only benchmarks, prompts, prompt_sets, prompt_aliases, models
+and checks are used.
 
 The point: every question of every run has its full raw trace stored, so later analysis can
 work from the saved logs without re-running inference. "Stored" means present in the log
@@ -23,7 +25,9 @@ Hard checks (rerun_list.csv, action "rerun"; exit code 1 if any):
                          e.g. a Predicted folder next to Predicted_Optimal
   count                  (b) rows per location x model x benchmark x prompt != questions x
                          samples, i.e. every question with every sample (all 10 AIME rounds);
-                         a prompt missing for a model x benchmark counts as 0 rows
+                         a prompt missing for a model x benchmark counts as 0 rows. Each prompt
+                         set is counted on its own: a model x benchmark with any folder of a set
+                         must have all of that set's prompts
   missing_thinking_text  thinking (the <think> text) is null
   missing_answer_text    raw_answer (the final answer text) is null; "" is a valid empty answer
   missing_token_counts   thinking_tokens or completion_tokens is null
@@ -72,6 +76,7 @@ ROUND_RE = re.compile(r"round-(\d+)_results\.json$")
 QKEY_RE = re.compile(r"question_(\d+)$")
 SKIP = [("_smoke",), ("legacy", "logs")]   # path prefixes not checked (see the docstring)
 LEGACY = ("legacy", "logs_new")            # checked only with --include-legacy
+SYSTEM = "system"                          # the prompt set in the manifest's `prompts` (no set folder)
 
 
 def download(manifest: dict, revision: str, models: list | None, benchmarks: list | None,
@@ -110,10 +115,16 @@ class TokenCounter:
         return out
 
 
+def scope_of(loc: str, benchmark: str, model: str, prompt_set: str, prompt: str) -> str:
+    """The folder path: <loc><benchmark>/<model>/[<set>/]<prompt> (no set folder for the system set)."""
+    return f"{loc}{benchmark}/{model}/" + ("" if prompt_set == SYSTEM else f"{prompt_set}/") + prompt
+
+
 def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: list | None,
-                 include_legacy: bool = False) -> list[dict]:
-    """Every <location><benchmark>/<model>/<prompt>/ folder with round files, except SKIP (and
-    LEGACY unless include_legacy)."""
+                 include_legacy: bool = False, sets: set | frozenset = frozenset()) -> list[dict]:
+    """Every <location><benchmark>/<model>/[<set>/]<prompt>/ folder with round files, except SKIP
+    (and LEGACY unless include_legacy). <set> is one of `sets` (the manifest's prompt_sets);
+    without it the folder belongs to the system set."""
     skip = SKIP if include_legacy else SKIP + [LEGACY]
     by_dir: dict[Path, list[Path]] = {}
     for f in root.rglob("round-*_results.json"):
@@ -123,11 +134,15 @@ def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: lis
         parts = d.relative_to(root).parts
         if len(parts) < 3 or any(parts[:len(x)] == x for x in skip):
             continue
-        *loc, benchmark, model, prompt = parts
+        if len(parts) >= 4 and parts[-2] in sets:
+            *loc, benchmark, model, prompt_set, prompt = parts
+        else:
+            *loc, benchmark, model, prompt = parts
+            prompt_set = SYSTEM
         if (benchmarks and benchmark not in benchmarks) or (models and not any(fnmatchcase(model, m) for m in models)):
             continue
         folders.append({"location": "".join(p + "/" for p in loc), "benchmark": benchmark, "model": model,
-                        "prompt": aliases.get(prompt, prompt),
+                        "set": prompt_set, "prompt": aliases.get(prompt, prompt),
                         "files": sorted(files, key=lambda p: int(ROUND_RE.search(p.name).group(1)))})
     return folders
 
@@ -142,14 +157,15 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
     the report and rerun list."""
     checks = manifest["checks"]
     benches = manifest["benchmarks"]
-    prompts = set(manifest["prompts"])
+    sets = {SYSTEM: list(manifest["prompts"]), **(manifest.get("prompt_sets") or {})}   # set -> its prompts
     known = manifest["models"]
-    folders = find_folders(root, manifest.get("prompt_aliases", {}), models, benchmarks, include_legacy)
+    folders = find_folders(root, manifest.get("prompt_aliases", {}), models, benchmarks, include_legacy,
+                           set(sets) - {SYSTEM})
     print(f"Checking {source or root}: {len(folders)} prompt folders")
 
     issues = []
     seen = Counter()
-    cell_rows = Counter()                      # (location, benchmark, model, prompt) -> rows
+    cell_rows = Counter()                      # (location, benchmark, model, set, prompt) -> rows
     cell_keys = defaultdict(set)               # same -> {(question_id, sample_idx)}
     golds = defaultdict(lambda: defaultdict(set))
     missing = defaultdict(lambda: defaultdict(list))   # check -> (location, model, scope) -> row ids
@@ -164,9 +180,9 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
         issue("count", "-", "no log folders found (check --models / --benchmarks)")
 
     for fd in folders:
-        loc, b, m, p = fd["location"], fd["benchmark"], fd["model"], fd["prompt"]
-        cell = (loc, b, m, p)
-        scope = f"{loc}{b}/{m}/{p}"
+        loc, b, m, ps, p = fd["location"], fd["benchmark"], fd["model"], fd["set"], fd["prompt"]
+        cell = (loc, b, m, ps, p)
+        scope = scope_of(*cell)
         judged = benches.get(b, {}).get("judged", False)
         entry = known.get(m) or {}
         if entry.get("backend") is None or entry.get("quantization") is None:
@@ -224,7 +240,7 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
             else:
                 correct = rec.get("correct", rec.get("passed_all_tests"))
             extracted = (rec.get("extracted_code") or None) if "extracted_code" in rec else rec.get("extracted_answer")
-            sm = summary[(loc, m, b)]
+            sm = summary[(loc, m, b, ps)]
             sm["rows"] += 1
             sm["correct"] += bool(correct)
             sm["graded"] += correct is not None
@@ -234,13 +250,15 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
     # (a) duplicate keys
     for key, n in seen.items():
         if n > 1:
-            loc, b, m, p, qid, s = key
-            issue("duplicate_key", f"{loc}{b}/{m}/{p}", f"{qid}#{s} appears {n} times", model=(loc, m))
+            *cell, qid, s = key
+            issue("duplicate_key", scope_of(*cell), f"{qid}#{s} appears {n} times", model=(cell[0], cell[2]))
 
-    # (b) exact counts, with missing prompts as 0 rows
-    for loc, b, m in sorted({c[:3] for c in cell_rows}):
-        for p in sorted(prompts | {c[3] for c in cell_rows if c[:3] == (loc, b, m)}):
-            cell, spec, scope = (loc, b, m, p), benches.get(b), f"{loc}{b}/{m}/{p}"
+    # (b) exact counts, with missing prompts as 0 rows; each prompt set on its own
+    for loc, b, m, ps in sorted({c[:4] for c in cell_rows}):
+        prompts = set(sets[ps])
+        for p in sorted(prompts | {c[4] for c in cell_rows if c[:4] == (loc, b, m, ps)}):
+            cell, spec = (loc, b, m, ps, p), benches.get(b)
+            scope = scope_of(*cell)
             if spec is None or p not in prompts:
                 issue("count", scope, f"benchmark or prompt not in the manifest ({cell_rows[cell]} rows)",
                       model=(loc, m))
@@ -287,11 +305,11 @@ def write_report(out_dir: Path, issues: list[dict], summary: dict, source: str) 
         L.extend(f"  - `{i['scope']}`: {i['detail']}" for i in items[:60])
         L.append("" if items else "None.\n")
     L.append("## Per model x benchmark\n")
-    L.append("| Location | Model | Benchmark | Rows | Accuracy | hit_token_cap | no extracted_answer |")
-    L.append("|---|---|---|---|---|---|---|")
-    for (loc, m, b), s in sorted(summary.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2])):
+    L.append("| Location | Model | Benchmark | Prompt set | Rows | Accuracy | hit_token_cap | no extracted_answer |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    for (loc, m, b, ps), s in sorted(summary.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2], kv[0][3] != SYSTEM, kv[0][3])):
         acc = f"{s['correct'] / s['graded']:.3f}" if s["graded"] else "ungraded"
-        L.append(f"| {loc or '(top)'} | {m} | {b} | {s['rows']:,} | {acc} | {s['hit_token_cap']:,} | "
+        L.append(f"| {loc or '(top)'} | {m} | {b} | {ps} | {s['rows']:,} | {acc} | {s['hit_token_cap']:,} | "
                  f"{s['no_extracted_answer']:,} |")
     (out_dir / "verify_report.md").write_text("\n".join(L) + "\n")
 
@@ -301,7 +319,7 @@ def print_summary(issues: list[dict], summary: dict, report: Path, examples: int
     hard = [i for i in issues if i["action"] == "rerun"]
     review = [i for i in issues if i["action"] == "review"]
     per_model = defaultdict(lambda: {"benchmarks": set(), "rows": 0, "cap": 0, "issues": 0})
-    for (loc, m, b), s in summary.items():
+    for (loc, m, b, _), s in summary.items():
         e = per_model[(loc, m)]
         e["benchmarks"].add(b)
         e["rows"] += s["rows"]

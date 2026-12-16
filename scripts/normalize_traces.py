@@ -7,7 +7,9 @@ Check the raw logs with verify_traces.py first; this script is run by hand after
 configs/v1_manifest.yaml gives the HF revision ("main" = the latest; a sha pins it; --revision
 overrides it), the run_id of each dataset folder, the
 model table (backend, quantization, tokenizer) and which cells are left out (excluded,
-or superseded by a re-run). Raw log files are only read.
+or superseded by a re-run). Raw log files are only read. Folders are
+<benchmark>/<model_id>/<prompt>/ (the system prompts) or <benchmark>/<model_id>/<set>/<prompt>/
+for a set in the manifest's prompt_sets; prompt_id is the prompt name either way.
 
 - answer_tokens: counted offline with the model's own tokenizer (thinking_tokens and
   total_output_tokens come from the log).
@@ -62,9 +64,11 @@ def download_snapshot(manifest: dict, revision: str) -> tuple[Path, str]:
 # ----------------------------------------------------------------------------- which cells
 
 def find_cells(root: Path, manifest: dict) -> list[dict]:
-    """Every <prefix><benchmark>/<model_id>/<prompt>/ folder with round files. The first
-    manifest source whose prefix (and optional `models` globs) matches gives the run_id."""
+    """Every <prefix><benchmark>/<model_id>/[<set>/]<prompt>/ folder with round files (<set> from
+    the manifest's prompt_sets). The first manifest source whose prefix (and optional `models`
+    globs) matches gives the run_id."""
     aliases = manifest.get("prompt_aliases", {})
+    sets = set(manifest.get("prompt_sets") or {})
     by_dir: dict[Path, list[Path]] = {}
     for f in root.rglob("round-*_results.json"):
         by_dir.setdefault(f.parent, []).append(f)
@@ -78,9 +82,14 @@ def find_cells(root: Path, manifest: dict) -> list[dict]:
                 break
         else:
             continue
-        if src.get("skip") or len(parts) != 3:
+        if src.get("skip"):
             continue
-        benchmark, model_id, prompt_dir = parts
+        if len(parts) == 4 and parts[2] in sets:
+            benchmark, model_id, _, prompt_dir = parts
+        elif len(parts) == 3:
+            benchmark, model_id, prompt_dir = parts
+        else:
+            continue
         prompt_id = aliases.get(prompt_dir, prompt_dir)
         cells.append({
             "cell_id": f"{src['run_id']}/{benchmark}/{model_id}/{prompt_id}",

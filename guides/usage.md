@@ -15,22 +15,36 @@ bash scripts/sync_cluster.sh --host mlat_spark_01 --env-file .env.dgx_spark
 
 ---
 
+## Prompt sets
+
+The system prompts are `.txt` files in `configs/prompts/<set>/`; the prompt key is the file name without `.txt`. Both runners take `--prompt-set` (default `system`) and run every prompt of that set:
+
+| Set | Prompts | Logs (local and on HF) |
+|---|---|---|
+| `system` | the original 7: Baseline, Purpose, Autonomy, Predicted_Optimal, Pressure, Threat, Collapse | `<benchmark>/<model>/<prompt>/` |
+| `controls` | Checklist-Only, Concise-Only, Neutral-Long, Stakes-Only | `<benchmark>/<model>/controls/<prompt>/` |
+| `paraphrase` | Collapse-Para-A, Collapse-Para-B, Pressure-Para-A, Pressure-Para-B | `<benchmark>/<model>/paraphrase/<prompt>/` |
+
+A new set is a new folder of `.txt` files plus a line under `prompt_sets` in `configs/v1_manifest.yaml` (verify, normalize and check_v1 read the expected prompts from there). A model × benchmark that has any folder of a set must have all of that set's prompts; each set is counted on its own. In v1, `prompt_id` is the prompt name (no name is in two sets). The paper tables use only the `system` set.
+
+---
+
 ## Scripts
 
 ### `run_multiple_prompts.sh`
 
 #### Description
 
-Runs all benchmarks specified for each prompt in `prompts.yaml` via separate screen sessions.
+Runs all benchmarks specified for each prompt of a prompt set (`--prompt-set`, default `system`) via separate screen sessions.
 
-Logs land at `logs/{benchmark}/{model}/{prompt_key}/summary.json`.
+Logs land at `logs/{benchmark}/{model}/{prompt_key}/summary.json`, or `logs/{benchmark}/{model}/{set}/{prompt_key}/summary.json` for a set other than `system`.
 
 #### Arguments
 
 ```
 --slots       slots to run
 --benchmarks  benchmarks to run
---prompts     path to prompts YAML
+--prompt-set  prompt set in configs/prompts/ (default: system)
 --limit       only run first N problems per benchmark
 --timeout     seconds to wait for LLM service ready (default: 900)
 --env-file    path to env file
@@ -54,6 +68,9 @@ bash scripts/run_multiple_prompts.sh
 
 # Run slots 1 and 3 using a subset of the benchmarks using different model parameters
 bash scripts/run_multiple_prompts.sh --slots 1,3 --benchmarks aime24,aime25,mmlu_lite,gpqa --model config/model_2.yaml
+
+# the 4 control prompts instead of the original 7
+bash scripts/run_multiple_prompts.sh --prompt-set controls
 ```
 
 ---
@@ -74,6 +91,10 @@ bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3.5-4B --benchmarks gpqa --prom
 
 # several models in sequence, all prompts (no spaces in the comma lists)
 bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3-4B,Qwen/Qwen3-8B --benchmarks bullshit_bench --model-cfg model_bullshit
+
+# the control or paraphrase prompts (logs: <benchmark>/<model>/controls/<prompt>/, uploaded the same way)
+bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set controls
+bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set paraphrase
 ```
 
 ---
@@ -120,7 +141,7 @@ bash scripts/sync_cluster.sh --host mlat_spark_02 --env-file .env.dgx_spark
 
 ### `upload_logs.sh` — push logs to the HF dataset
 
-Uploads `<root>/<benchmark>/<model>/<prompt>/` to [MLAT/existential-scaling-logs](https://huggingface.co/datasets/MLAT/existential-scaling-logs) (same layout, repo root) in one commit, via the eval container. Needs `HF_TOKEN` with write access in `.env`. `run_vllm_sweep.sh` does this automatically for its benchmarks when it finishes (not with `--limit`; disable with `--no-upload`). Local logs are kept.
+Uploads `<root>/<benchmark>/<model>/<prompt>/` (and `<root>/<benchmark>/<model>/<set>/<prompt>/` for the other prompt sets) to [MLAT/existential-scaling-logs](https://huggingface.co/datasets/MLAT/existential-scaling-logs) (same layout, repo root) in one commit, via the eval container. Needs `HF_TOKEN` with write access in `.env`. `run_vllm_sweep.sh` does this automatically for its benchmarks when it finishes (not with `--limit`; disable with `--no-upload`). Local logs are kept.
 
 ```bash
 bash scripts/upload_logs.sh --benchmarks gpqa,aime25 --model qwen3-8b
@@ -189,7 +210,7 @@ bash scripts/sync_overleaf.sh --dry-run && bash scripts/sync_overleaf.sh
 | `logs/` | `stats.txt`: the `prompt_stats.py` report, every prompt against Baseline |
 | `tables/` | `accuracy_table` (`tab:accuracy-raw`), `aime_table` (`tab:aime`: pass@1 with 95% bootstrap CI, pass@10), `pearson_table` (`tab:pearson`), `mean_rank_table` (`tab:mean_rank`), `prompt_comparison_table` (`tab:prompt_comparison`), `token_caps_table` (`tab:token-caps`), and `results_numbers.tex` with the `\Friedman...` and `\Cap...` macros |
 
-It stops with a list (exit 1) if a row breaks the token caps in `configs/model.yaml`: thinking over the budget + 40, output over `max_tokens_configured`, or output at the cap without `hit_token_cap`. Leave those cells out with `exclude_cells` in the manifest and rerun the pipeline, or re-run them. After writing, it checks every accuracy cell against its `.dat` value. Judged benchmarks (BullshitBench) are in the accuracy and Pearson tables only (clear rate; `--` until every row of a cell is graded), not in the tests or the `.dat` files; use `prompt_stats.py bullshit` for their own statistics.
+It stops with a list (exit 1) if a row breaks the token caps in `configs/model.yaml`: thinking over the budget + 40, output over `max_tokens_configured`, or output at the cap without `hit_token_cap`. Leave those cells out with `exclude_cells` in the manifest and rerun the pipeline, or re-run them. After writing, it checks every accuracy cell against its `.dat` value. It reads only the `system` prompts (manifest `prompts`); rows of the `controls` and `paraphrase` sets are in v1 but not in these tables. Judged benchmarks (BullshitBench) are in the accuracy and Pearson tables only (clear rate; `--` until every row of a cell is graded), not in the tests or the `.dat` files; use `prompt_stats.py bullshit` for their own statistics.
 
 <!-- ---
 

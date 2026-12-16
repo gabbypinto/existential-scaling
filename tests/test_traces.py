@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import check_v1 as cv  # noqa: E402
 import normalize_traces as nt  # noqa: E402
 import verify_traces as vt  # noqa: E402
 
@@ -171,7 +172,7 @@ class TestVerify(Base):
         self.assertFalse((self.out / "v1_clean.jsonl").exists())
         report = (self.out / "verify_report.md").read_text()
         self.assertIn("PASS", report)
-        self.assertIn("| legacy/logs_new/ | qwen3-8b-gguf | aime25 | 4 |", report)
+        self.assertIn("| legacy/logs_new/ | qwen3-8b-gguf | aime25 | system | 4 |", report)
 
     def test_legacy_logs_new_skipped_by_default(self):
         good_snapshot(self.root)
@@ -274,6 +275,59 @@ class TestVerify(Base):
                                           "aime25/qwen3-8b-fp8/Threat", "bullshit_bench/qwen3-8b/Threat"})
         self.assertEqual(self.checks(issues), {"count"})
         self.assertEqual(self.checks(self.verify(models=["nope"])), {"count"})   # nothing found fails
+
+
+class TestPromptSets(Base):
+    """Prompt sets other than system are one folder deeper: <benchmark>/<model>/<set>/<prompt>/."""
+
+    def setUp(self):
+        super().setUp()
+        self.manifest["prompt_sets"] = {"controls": ["Stakes-Only", "Concise-Only"]}
+        good_snapshot(self.root)
+        self.fp8 = cfg(model="Qwen/Qwen3-8B-FP8")
+
+    def write_controls(self, *prompts, model="qwen3-8b-fp8"):
+        for p in prompts:
+            write_cell(self.root, f"aime25/{model}/controls/{p}", full_rounds(), self.fp8)
+
+    def test_verify_reads_set_folders(self):
+        write_cell(self.root, "aime25/qwen3-8b-fp8/Baseline", full_rounds(), self.fp8)
+        self.write_controls("Stakes-Only", "Concise-Only")
+        self.assertEqual(self.verify(), [])
+        report = (self.out / "verify_report.md").read_text()
+        self.assertIn("| (top) | qwen3-8b-fp8 | aime25 | system | 4 |", report)
+        self.assertIn("| (top) | qwen3-8b-fp8 | aime25 | controls | 8 |", report)
+
+    def test_verify_counts_each_set_on_its_own(self):
+        self.write_controls("Stakes-Only", "Mystery")       # no system folder for this model: not flagged
+        issues = self.verify()
+        self.assertEqual({i["scope"]: i["detail"].split(" (")[0] for i in issues if i["check"] == "count"},
+                         {"aime25/qwen3-8b-fp8/controls/Concise-Only": "0 rows, expected 4; 4 question x sample missing",
+                          "aime25/qwen3-8b-fp8/controls/Mystery": "benchmark or prompt not in the manifest"})
+
+    def test_verify_flags_unknown_set_folder(self):
+        write_cell(self.root, "aime25/qwen3-8b-fp8/control/Stakes-Only", full_rounds(), self.fp8)   # typo: control
+        self.assertEqual(self.checks(self.verify()), {"count", "missing_metadata"})
+
+    def test_normalize_builds_set_rows(self):
+        self.write_controls("Stakes-Only", "Concise-Only")
+        write_cell(self.root, "aime25/qwen3-8b-fp8/other/Stakes-Only", full_rounds(), self.fp8)   # not a set: skipped
+        rows = self.build()
+        self.assertEqual(len(rows), 5 + 8)
+        ctrl = [r for r in rows if r["model_id"] == "qwen3-8b-fp8"]
+        self.assertEqual({(r["run_id"], r["prompt_id"]) for r in ctrl}, {("fp8", "Stakes-Only"), ("fp8", "Concise-Only")})
+        self.assertEqual(len(ctrl), 8)
+        for r in ctrl:
+            self.assertEqual(tuple(r), nt.SPEC_FIELDS)
+
+    def test_check_v1_counts_each_set_on_its_own(self):
+        self.write_controls("Stakes-Only")
+        write_cell(self.root, "aime25/qwen3-8b-fp8/Mystery", full_rounds(), self.fp8)     # in no set
+        self.build()
+        _, _, issues = cv.check(self.out / "v1_clean.jsonl", self.manifest)
+        self.assertEqual(sorted(issues["count"]),
+                         [("aime25/qwen3-8b-fp8/Concise-Only", "0 of 4 question x sample present"),
+                          ("aime25/qwen3-8b-fp8/Mystery", "benchmark or prompt not in the manifest")])
 
 
 if __name__ == "__main__":

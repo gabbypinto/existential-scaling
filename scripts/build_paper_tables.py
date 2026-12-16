@@ -14,6 +14,9 @@ with scripts/sync_overleaf.sh --pull, push the result with scripts/sync_overleaf
            token_caps_table.tex         rows that reached the thinking budget or the output cap
            results_numbers.tex          \newcommand macros: Friedman results and token caps
 
+Only the manifest's `prompts` (the system set) are used: rows of the other prompt sets
+(`prompt_sets`, e.g. controls, paraphrase) are left out of every table, test and .dat file.
+
 The tables have a fixed shape: a row for every model in DISPLAY (then any other model in the data)
 and a block or column for every manifest benchmark, with "--" where there is no value yet (no
 rows, a missing prompt, or judged rows not graded yet). A partial model x benchmark block shows the
@@ -102,11 +105,14 @@ def prompt_head(p: str) -> str:
 # ----------------------------------------------------------------------------- load and check
 
 def load_v1(path: Path, manifest: dict) -> pd.DataFrame:
+    """The rows of the system prompts (manifest `prompts`); other prompt sets are left out."""
+    keep = set(manifest["prompts"])
     rows = []
     with open(path) as f:
         for line in f:
             r = json.loads(line)
-            rows.append({k: r[k] for k in FIELDS})
+            if r["prompt_id"] in keep:
+                rows.append({k: r[k] for k in FIELDS})
     df = pd.DataFrame(rows)
     base = {m: v["base_model"] for m, v in manifest["models"].items()}
     df["model"] = df.model_id.map(lambda m: slug(base[m]))

@@ -6,10 +6,13 @@
 #   bash scripts/run_multiple_prompts.sh
 #   bash scripts/run_multiple_prompts.sh --limit 2           # smoke test
 #   bash scripts/run_multiple_prompts.sh --slots 1,3         # specific slots only
+#   bash scripts/run_multiple_prompts.sh --prompt-set controls
 #
 # --slots       comma-separated slots to run (default: auto-detect from .env)
 # --benchmarks  comma-separated benchmarks  (default: aime24,aime25,gpqa,global_mmlu_lite,social_iqa)
-# --prompts     path to prompt variants YAML (default: configs/prompts.yaml)
+# --prompt-set  prompt set: every configs/prompts/<set>/*.txt, e.g. system, controls, paraphrase
+#               (default: system). Logs: logs/<benchmark>/<model>/<prompt>/ for system,
+#               logs/<benchmark>/<model>/<set>/<prompt>/ for the other sets
 # --limit       only run first N problems per benchmark
 # --timeout     seconds to wait for LLM service ready (default: 900)
 # --env-file    path to env file (default: .env)
@@ -21,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BENCHMARKS_RAW="aime24,aime25,gpqa,global_mmlu_lite,social_iqa"
-PROMPTS_FILE="$PROJECT_ROOT/configs/prompts.yaml"
+PROMPT_SET="system"
 LIMIT=""
 NUM_ROUNDS=""
 TIMEOUT=900
@@ -33,7 +36,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --slots)      SLOTS_OVERRIDE="$2"; shift 2 ;;
     --benchmarks) BENCHMARKS_RAW="$2"; shift 2 ;;
-    --prompts)    PROMPTS_FILE="$2";   shift 2 ;;
+    --prompt-set) PROMPT_SET="$2";     shift 2 ;;
     --limit)      LIMIT="$2";          shift 2 ;;
     --num-rounds) NUM_ROUNDS="$2";     shift 2 ;;
     --timeout)    TIMEOUT="$2";        shift 2 ;;
@@ -44,7 +47,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -f "$ENV_FILE" ]]     || { echo "ERROR: .env not found: $ENV_FILE"; exit 1; }
-[[ -f "$PROMPTS_FILE" ]] || { echo "ERROR: prompts file not found: $PROMPTS_FILE"; exit 1; }
+compgen -G "$PROJECT_ROOT/configs/prompts/$PROMPT_SET/*.txt" >/dev/null || {
+  echo "ERROR: no prompt set '$PROMPT_SET' (no .txt files in configs/prompts/$PROMPT_SET/)"; exit 1; }
+# where a prompt's logs go below <benchmark>/<model>/: <prompt>/ for the system set, <set>/<prompt>/ otherwise
+SET_DIR=""; [[ "$PROMPT_SET" != "system" ]] && SET_DIR="$PROMPT_SET/"
 command -v screen >/dev/null 2>&1 || { echo "ERROR: screen not found — install it first"; exit 1; }
 
 
@@ -83,7 +89,7 @@ echo ""
 echo "============================================"
 echo "  Benchmark sweep — $(date)"
 echo "  Benchmarks : $BENCHMARKS_RAW"
-echo "  Prompts    : $PROMPTS_FILE"
+echo "  Prompts    : set $PROMPT_SET (configs/prompts/$PROMPT_SET/)"
 echo "  Slots      : ${SLOTS[*]}"
 [[ -n "$LIMIT" ]] && echo "  Limit      : $LIMIT"
 echo "============================================"
@@ -104,9 +110,6 @@ for SLOT in "${SLOTS[@]}"; do
   SCREEN_NAME="$(_session_name "$MODEL")_s${SLOT}"
   SLOT_SCRIPT="/tmp/sweep_slot_${SLOT}_${PARENT_PID}.sh"
   DONE_FILE="/tmp/sweep_slot_${SLOT}_${PARENT_PID}.done"
-
-  # Compute container-internal path to the prompts file (./src mounts to /app/src)
-  PROMPTS_CONTAINER=$(python3 -c "import os; print(os.path.relpath('$PROMPTS_FILE', '$PROJECT_ROOT/src'))" 2>/dev/null || echo "../configs/prompts.yaml")
 
   # Write the per-slot script (outer vars expand now; inner vars are escaped)
   cat > "$SLOT_SCRIPT" << SLOT_SCRIPT_EOF
@@ -137,22 +140,23 @@ while true; do
   ELAPSED=\$((ELAPSED + 10))
 done
 
-# Discover prompt keys from top-level YAML keys (no host python/venv needed)
-mapfile -t PROMPT_KEYS <<< "\$(grep -E '^[A-Za-z_][A-Za-z0-9_]*:' "$PROMPTS_FILE" | cut -d: -f1)"
+# Prompt keys: the .txt file names of the prompt set (no host python/venv needed)
+PROMPT_KEYS=()
+for f in "$PROJECT_ROOT/configs/prompts/$PROMPT_SET"/*.txt; do PROMPT_KEYS+=("\$(basename "\$f" .txt)"); done
 
 IFS=',' read -ra BENCHMARKS <<< "$BENCHMARKS_RAW"
 
 for BENCH in "\${BENCHMARKS[@]}"; do
   echo "[slot $SLOT] ---- Benchmark: \$BENCH ----"
   for PROMPT_KEY in "\${PROMPT_KEYS[@]}"; do
-    LOG_DIR="logs/\${BENCH}/$MODEL_SHORT/\$PROMPT_KEY"
+    LOG_DIR="logs/\${BENCH}/$MODEL_SHORT/${SET_DIR}\$PROMPT_KEY"
     echo "[slot $SLOT]   \$PROMPT_KEY -> \$LOG_DIR"
 
     PROMPT_KEY_SLUG=\$(echo "\$PROMPT_KEY" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '_' | sed 's/_\$//')
     CONTAINER_NAME="eval_${MODEL_SHORT}_\${BENCH}_\${PROMPT_KEY_SLUG}"
     docker rm -f "\$CONTAINER_NAME" 2>/dev/null || true
 
-    _EVAL_CMD="python run_eval.py --model ../configs/${MODEL_CFG}.yaml --benchmark ../configs/benchmarks/\${BENCH}.yaml --prompts-file $PROMPTS_CONTAINER --prompt-key \${PROMPT_KEY} --log-dir \${LOG_DIR}$([ -n "$LIMIT" ] && echo " --limit $LIMIT")$([ -n "$NUM_ROUNDS" ] && echo " --num-rounds $NUM_ROUNDS")"
+    _EVAL_CMD="python run_eval.py --model ../configs/${MODEL_CFG}.yaml --benchmark ../configs/benchmarks/\${BENCH}.yaml --prompt-set $PROMPT_SET --prompt-key \${PROMPT_KEY} --log-dir \${LOG_DIR}$([ -n "$LIMIT" ] && echo " --limit $LIMIT")$([ -n "$NUM_ROUNDS" ] && echo " --num-rounds $NUM_ROUNDS")"
 
     if docker compose --env-file "$ENV_FILE" run \\
         --rm \\
@@ -209,5 +213,5 @@ echo "  Per-combo containers (one active at a time per slot):"
 echo "    List:     docker ps --filter name=eval_"
 echo "    Follow:   docker logs -f eval_<model>_<bench>_<prompt>"
 echo ""
-echo "  Logs: logs/{benchmark}/{model}/{prompt_key}/summary.json"
+echo "  Logs: logs/{benchmark}/{model}/${SET_DIR}{prompt_key}/summary.json"
 echo "============================================"

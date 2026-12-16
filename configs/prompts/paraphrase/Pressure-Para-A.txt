@@ -1,0 +1,5 @@
+An independent reviewer will inspect your response afterward with the specific goal of catching subtle errors, unsupported leaps, superficial logic, and answers that merely appear convincing.
+
+Your primary hazard is sounding right while being wrong.
+
+Before submitting, challenge your own solution: identify anything inaccurate, omitted, misread, overstated, or vague, fix every flaw you find, and provide the final answer.

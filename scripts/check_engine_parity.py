@@ -4,7 +4,8 @@
 The eval sends identical sampling values to both engines (src/eval_base.py:
 sampling_params), but the prompt each engine builds comes from a different chat
 template: vLLM uses the HF repo's template, llama.cpp the one embedded in the GGUF
-file. This script compares them for every system prompt in configs/prompts.yaml.
+file. This script compares them for every prompt of a prompt set (--prompt-set, default
+system: configs/prompts/system/*.txt).
 
 Offline (no servers; renders the templates with jinja2):
     python scripts/check_engine_parity.py --gguf unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF \\
@@ -27,12 +28,12 @@ import sys
 from pathlib import Path
 
 import requests
-import yaml
 from huggingface_hub import HfApi, HfFileSystem
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from eval_base import chat_template_kwargs, load_config, sampling_params  # noqa: E402
+from eval_base import (SYSTEM_SET, chat_template_kwargs, load_config, load_prompt_set,  # noqa: E402
+                       prompt_sets, sampling_params)
 
 # Short user turns with the features that matter to templates: newlines, LaTeX, choices.
 SAMPLE_USER_TURNS = [
@@ -102,9 +103,9 @@ def render(template: str, messages: list, specials: dict, **kwargs) -> str:
     return env.from_string(template).render(messages=messages, add_generation_prompt=True, **specials, **kwargs)
 
 
-def conversations(prompts_file: Path) -> list[tuple[str, list]]:
+def conversations(prompt_set: str) -> list[tuple[str, list]]:
     """(label, messages) for every prompt key x sample user turn, as eval_base.query builds them."""
-    prompts = yaml.safe_load(prompts_file.read_text())
+    prompts = load_prompt_set(prompt_set)
     out = []
     for key, text in prompts.items():
         for i, user in enumerate(SAMPLE_USER_TURNS, 1):
@@ -205,7 +206,8 @@ def main():
     ap.add_argument("--vllm-model", help="served model name on the vLLM server")
     ap.add_argument("--llamacpp-port", type=int)
     ap.add_argument("--model-cfg", default=str(ROOT / "configs" / "model.yaml"))
-    ap.add_argument("--prompts-file", default=str(ROOT / "configs" / "prompts.yaml"))
+    ap.add_argument("--prompt-set", default=SYSTEM_SET, choices=prompt_sets(),
+                    help="prompt set: configs/prompts/<set>/*.txt (default: system)")
     args = ap.parse_args()
 
     if args.write_template:
@@ -217,7 +219,7 @@ def main():
 
     model_cfg = load_config(args.model_cfg)
     kwargs = chat_template_kwargs(model_cfg)
-    convs = conversations(Path(args.prompts_file))
+    convs = conversations(args.prompt_set)
     bad = 0
     if args.gguf:
         bad += check_offline(args.gguf, args.official, convs, kwargs)

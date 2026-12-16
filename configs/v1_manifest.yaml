@@ -4,7 +4,7 @@
 #   2. python scripts/normalize_traces.py  builds data/v1/v1_clean.jsonl from hf.revision below
 #                                          (or --revision <sha>); the sha used goes into v1_build_info.json
 #   3. python scripts/check_v1.py          checks v1_clean.jsonl (duplicates, counts, token sums)
-# verify_traces.py reads only benchmarks, prompts, prompt_aliases, models and checks.
+# verify_traces.py reads only benchmarks, prompts, prompt_sets, prompt_aliases, models and checks.
 # normalize_traces.py reads everything; sources / exclude_cells / supersede decide which
 # folders go into v1. A new model folder needs a line under `models`; its name ending
 # (-gguf, -fp8, -fp8-dynamic, -otf-fp8, -v100) already picks its run_id in `sources`.
@@ -15,8 +15,8 @@ hf:
   revision: main   # the latest raw logs; put a sha here to pin v1 to one revision
 
 # Dataset folder -> run_id. First match wins. Below the prefix the path is
-# <benchmark>/<model_id>/<prompt>/round-N_results.json. `models` (optional) limits a
-# source to model folders matching these globs.
+# <benchmark>/<model_id>/<prompt>/round-N_results.json (or <benchmark>/<model_id>/<set>/<prompt>/
+# for the prompt_sets below). `models` (optional) limits a source to model folders matching these globs.
 sources:
   - prefix: _smoke/
     skip: true
@@ -69,7 +69,16 @@ supersede:
 prompt_aliases:
   Predicted: Predicted_Optimal
 
+# The system set (configs/prompts/system/): logs in <benchmark>/<model_id>/<prompt>/.
 prompts: [Baseline, Purpose, Autonomy, Predicted_Optimal, Pressure, Threat, Collapse]
+
+# The other prompt sets (configs/prompts/<set>/) are one folder deeper:
+# <benchmark>/<model_id>/<set>/<prompt>/. In v1, prompt_id is the prompt name alone (no name is
+# in two sets). A model x benchmark with any folder of a set must have all of that set's prompts.
+# The paper tables use only `prompts` above.
+prompt_sets:
+  controls:   [Checklist-Only, Concise-Only, Neutral-Long, Stakes-Only]
+  paraphrase: [Collapse-Para-A, Collapse-Para-B, Pressure-Para-A, Pressure-Para-B]
 
 # Expected rows per model x benchmark x prompt = questions x samples.
 benchmarks:

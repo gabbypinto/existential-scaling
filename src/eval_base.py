@@ -56,6 +56,34 @@ def load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
+# System prompt sets: configs/prompts/<set>/<prompt>.txt. The prompt key is the file name
+# without .txt. The original 7 prompts are the "system" set and keep the top-level log
+# layout <root>/<benchmark>/<model>/<prompt>/; every other set gets its own folder level,
+# <root>/<benchmark>/<model>/<set>/<prompt>/.
+PROMPTS_DIR = Path(__file__).resolve().parent.parent / "configs" / "prompts"
+SYSTEM_SET = "system"
+
+
+def prompt_sets() -> list[str]:
+    """The prompt sets: folders under configs/prompts/ that hold .txt files."""
+    return sorted(d.name for d in PROMPTS_DIR.iterdir() if d.is_dir() and any(d.glob("*.txt")))
+
+
+def load_prompt_set(name: str) -> dict[str, str]:
+    """{prompt key: text} for configs/prompts/<name>/*.txt, sorted by key."""
+    files = sorted((PROMPTS_DIR / name).glob("*.txt"))
+    if not files:
+        raise SystemExit(f"unknown prompt set {name!r}: no .txt files in {PROMPTS_DIR / name} "
+                         f"(sets: {', '.join(prompt_sets())})")
+    return {f.stem: f.read_text().strip() for f in files}
+
+
+def prompt_log_dir(root, benchmark: str, model: str, prompt_set: str, key: str) -> Path:
+    """<root>/<benchmark>/<model>/<key> for the system set, <root>/<benchmark>/<model>/<set>/<key> otherwise."""
+    base = Path(root) / benchmark / model
+    return base / key if prompt_set == SYSTEM_SET else base / prompt_set / key
+
+
 def log(*args) -> None:
     """print() that keeps lines from concurrent requests from interleaving."""
     with _print_lock:

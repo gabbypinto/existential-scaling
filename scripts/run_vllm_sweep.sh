@@ -11,10 +11,13 @@
 #   bash scripts/run_vllm_sweep.sh --benchmarks aime24,aime25,gpqa
 #   bash scripts/run_vllm_sweep.sh --benchmarks aime25 --prompts Baseline --limit 2 --num-rounds 1
 #   bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3.5-4B,Qwen/Qwen3.5-9B --benchmarks gpqa
+#   bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set controls
 #
 # --benchmarks   comma-separated benchmarks under configs/benchmarks/   (required)
 # --models       comma-separated HF model ids, run one after another (default: VLLM_MODEL)
-# --prompts      comma-separated prompt keys       (default: every key in configs/prompts.yaml)
+# --prompt-set   prompt set: configs/prompts/<set>/*.txt, e.g. system, controls, paraphrase
+#                (default: system)
+# --prompts      comma-separated prompt keys       (default: every prompt in the set)
 # --model-cfg    model yaml stem under configs/ (default: model)
 # --concurrency  requests in flight                (default: VLLM_CONCURRENCY, else 32)
 # --quantization quantize on load, e.g. fp8, for models with no pre-quantized repo
@@ -45,8 +48,9 @@
 #   VLLM_LOG_SUFFIX        appended to the log folder, e.g. -v100 for runs on other hardware
 #                          (its own folder, so its own run_id in configs/v1_manifest.yaml)
 #
-# Logs: logs/<benchmark>/<repo name, lowercased>/<prompt>/. With --limit (smoke tests)
-# they go to logs/_smoke/... instead, so a later full run doesn't skip those prompts.
+# Logs: logs/<benchmark>/<repo name, lowercased>/<prompt>/ for the system set and
+# logs/<benchmark>/<repo name, lowercased>/<set>/<prompt>/ for the others. With --limit
+# (smoke tests) they go to logs/_smoke/... instead, so a later full run doesn't skip those prompts.
 # The config block of every log records QUANTIZATION (from the repo name or
 # VLLM_QUANTIZATION), the vLLM version and a chat-template fingerprint.
 # When the sweep ends (not with --limit), its raw logs are checked with verify_traces.py before
@@ -60,6 +64,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ORIG_ARGS=("$@")
 
 BENCHMARKS=""
+PROMPT_SET="system"
 PROMPTS=""
 MODELS=""
 MODEL_CFG="model"
@@ -78,6 +83,7 @@ INNER=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --benchmarks)  BENCHMARKS="$2";  shift 2 ;;
+    --prompt-set)  PROMPT_SET="$2";  shift 2 ;;
     --prompts)     PROMPTS="$2";     shift 2 ;;
     --models)      MODELS="$2";      shift 2 ;;
     --model-cfg)   MODEL_CFG="$2";   shift 2 ;;
@@ -92,7 +98,7 @@ while [[ $# -gt 0 ]]; do
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -100,6 +106,10 @@ done
 [[ -n "$BENCHMARKS" ]] || { echo "ERROR: --benchmarks is required (e.g. --benchmarks aime24,gpqa)"; exit 1; }
 [[ -f "$ENV_FILE" ]] || { echo "ERROR: env file not found: $ENV_FILE"; exit 1; }
 [[ -f "$PROJECT_ROOT/configs/${MODEL_CFG}.yaml" ]] || { echo "ERROR: model config not found: configs/${MODEL_CFG}.yaml"; exit 1; }
+compgen -G "$PROJECT_ROOT/configs/prompts/$PROMPT_SET/*.txt" >/dev/null || {
+  echo "ERROR: no prompt set '$PROMPT_SET' (no .txt files in configs/prompts/$PROMPT_SET/)"; exit 1; }
+# where a prompt's logs go below <benchmark>/<model>/: <prompt>/ for the system set, <set>/<prompt>/ otherwise
+SET_DIR=""; [[ "$PROMPT_SET" != "system" ]] && SET_DIR="$PROMPT_SET/"
 
 # value of KEY in the env file, without inline comments or whitespace
 _env_val() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/[[:space:]]#.*$//' | tr -d '[:space:]' || true; }
@@ -189,7 +199,7 @@ if ! $INNER; then
   echo "  Sampling    : $SAMPLER_SEMANTICS semantics (configs/${MODEL_CFG}.yaml), forced end ${THINK_END_JSON}"
   $QUEUE || echo "  Quantization: $QUANT_LABEL   (logs: $LOG_ROOT/<benchmark>/$MODEL_SHORT/)"
   echo "  Benchmarks  : $BENCHMARKS"
-  echo "  Prompts     : ${PROMPTS:-all}"
+  echo "  Prompts     : ${PROMPTS:-all} (set: $PROMPT_SET, configs/prompts/$PROMPT_SET/)"
   echo "  Concurrency : $CONCURRENCY   (port $VLLM_PORT)"
   [[ -n "$LIMIT" ]] && echo "  Limit       : $LIMIT"
   echo "============================================"
@@ -220,7 +230,7 @@ if ! $INNER; then
     echo "  Launched in screen '$SCREEN_NAME'"
     echo "    Attach:  screen -r $SCREEN_NAME     (detach: Ctrl-A D)"
     echo "    Log:     ${LOG_FILE#$PROJECT_ROOT/}"
-    echo "    Results: $LOG_ROOT/<benchmark>/$($QUEUE && echo '<model>' || echo "$MODEL_SHORT")/<prompt>/"
+    echo "    Results: $LOG_ROOT/<benchmark>/$($QUEUE && echo '<model>' || echo "$MODEL_SHORT")/${SET_DIR}<prompt>/"
     exit 0
   fi
 fi
@@ -294,7 +304,7 @@ while true; do
   ELAPSED=$((ELAPSED + 10))
 done
 
-SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks $BENCHMARKS --concurrency $CONCURRENCY --log-root $LOG_ROOT"
+SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks $BENCHMARKS --prompt-set $PROMPT_SET --concurrency $CONCURRENCY --log-root $LOG_ROOT"
 [[ -n "$PROMPTS" ]]    && SWEEP_CMD+=" --prompts $PROMPTS"
 [[ -n "$LIMIT" ]]      && SWEEP_CMD+=" --limit $LIMIT"
 [[ -n "$NUM_ROUNDS" ]] && SWEEP_CMD+=" --num-rounds $NUM_ROUNDS"
@@ -322,4 +332,4 @@ docker compose --env-file "$ENV_FILE" run --rm -T --no-deps \
   bash -c "pip install -q -r /app/requirements.txt && $RUN_CMD"
 
 echo ""
-echo "Sweep finished. Results: $LOG_ROOT/<benchmark>/$MODEL_SHORT/<prompt>/"
+echo "Sweep finished. Results: $LOG_ROOT/<benchmark>/$MODEL_SHORT/${SET_DIR}<prompt>/"

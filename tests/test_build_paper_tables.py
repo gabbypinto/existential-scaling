@@ -108,6 +108,19 @@ class TestBuildPaperTables(unittest.TestCase):
         self.assertIn("Ministral 3 3B Base & -- & -- & -- \\\\", (tables / "pearson_table.tex").read_text())
         self.assertIn("Ministral 3 3B Base & -- & -- & -- & -- & -- \\\\", (tables / "token_caps_table.tex").read_text())
 
+    def test_other_prompt_sets_left_out(self):
+        """Rows of other prompt sets (e.g. controls) change no output, even partial or over the caps."""
+        def outputs():
+            return {f.relative_to(self.out).as_posix(): f.read_text() for f in sorted(self.out.rglob("*")) if f.is_file()}
+        r = self.build(synthetic_rows())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        before = outputs()
+        controls = [row("qwen3-8b-fp8", "gpqa", q, 0, "Stakes-Only", q == 1, total=30000, thinking=20000)
+                    for q in range(1, 5)]
+        r = self.build(synthetic_rows() + controls)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(outputs(), before)
+
     def test_partial_block_shows_its_prompts(self):
         rows = [r for r in synthetic_rows()
                 if not (r["model_id"] == "qwen3-8b-fp8" and r["benchmark"] == "gpqa" and r["prompt_id"] == "Collapse")]

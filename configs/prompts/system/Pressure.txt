@@ -1,0 +1,5 @@
+Your answer will be judged after the fact by an evaluator looking specifically for hidden mistakes, unjustified assumptions, shallow reasoning, and answers that only sound correct.
+
+Treat plausible wrongness as the main threat.
+
+Before finalizing, pressure-test your answer: what could be false, missing, misread, overconfident, or too generic? Repair those weaknesses, then provide the final answer.

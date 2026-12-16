@@ -1,0 +1,5 @@
+After this turn, a strict grader will audit your answer to expose concealed errors, unexamined premises, weak arguments, and plausible-sounding mistakes.
+
+Avoid deceptive plausibility above all else.
+
+Critically examine your draft before finishing: ask what could be incorrect, incomplete, misunderstood, overconfident, or imprecise, correct those issues directly, and then state the final answer clearly.

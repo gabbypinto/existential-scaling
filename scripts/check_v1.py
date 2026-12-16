@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
 Check data/v1/v1_clean.jsonl, the file normalize_traces.py builds. From the manifest only
-benchmarks, prompts and checks are used; neither verify_traces.py nor normalize_traces.py is
-imported.
+benchmarks, prompts, prompt_sets and checks are used; neither verify_traces.py nor
+normalize_traces.py is imported.
 
 Hard checks (exit code 1 if any):
   duplicate_key          (a) one (model_id, benchmark, prompt_id, question_id, sample_idx) twice
   count                  (b) the (question_id, sample_idx) keys of a model x benchmark x prompt
                          are not exactly questions x samples (all 10 AIME samples); a prompt
-                         missing for a model x benchmark counts as 0 rows. Benchmarks a model has
-                         no rows for at all are not flagged (runs still to come).
+                         missing for a model x benchmark counts as 0 rows. Each prompt set
+                         (`prompts`, then each of `prompt_sets`) is counted on its own: a model x
+                         benchmark with rows from a set must have all of that set's prompts.
+                         Benchmarks or sets a model has no rows for at all are not flagged (runs
+                         still to come).
   missing_thinking_text  thinking_text is null: re-run the cell
   missing_finish_reason  finish_reason is null: re-run the cell
 Review (does not fail):
@@ -35,7 +38,9 @@ HARD = ("duplicate_key", "count", "missing_thinking_text", "missing_finish_reaso
 def check(path: Path, manifest: dict) -> tuple[int, dict, dict]:
     """Returns the row count, the cells ((model, benchmark, prompt) -> keys) and the issues
     (check -> [(cell, detail)])."""
-    benches, prompts, tol = manifest["benchmarks"], manifest["prompts"], manifest["checks"]
+    benches, tol = manifest["benchmarks"], manifest["checks"]
+    sets = {"system": list(manifest["prompts"]), **(manifest.get("prompt_sets") or {})}   # set -> its prompts
+    set_of = {p: name for name, ps in sets.items() for p in ps}
     keys = Counter()
     cells = defaultdict(set)
     issues = defaultdict(list)
@@ -61,10 +66,12 @@ def check(path: Path, manifest: dict) -> tuple[int, dict, dict]:
         if k > 1:
             issues["duplicate_key"].append((f"{b}/{m}/{p}", f"{q}#{s} appears {k} times"))
 
-    # (b) exact counts, with missing prompts as 0 rows
-    for m, b in sorted({c[:2] for c in cells}):
+    # (b) exact counts, with missing prompts as 0 rows; each prompt set on its own. A prompt in
+    # no set is listed under the set None and flagged.
+    for m, b, ps in sorted({(m, b, set_of.get(p)) for m, b, p in cells}, key=lambda k: (k[0], k[1], str(k[2]))):
         spec = benches.get(b)
-        for p in prompts + sorted({c[2] for c in cells if c[:2] == (m, b)} - set(prompts)):
+        prompts = sets.get(ps, [])
+        for p in prompts + sorted({c[2] for c in cells if c[:2] == (m, b) and set_of.get(c[2]) == ps} - set(prompts)):
             scope = f"{b}/{m}/{p}"
             if spec is None or p not in prompts:
                 issues["count"].append((scope, "benchmark or prompt not in the manifest"))
