@@ -1,33 +1,47 @@
-# Ministral 3 3B Reasoning: keeps thinking ON during a system-prompt sweep.
+# configs/model.yaml for Ministral 3 3B Reasoning (mistralai/Ministral-3-3B-Reasoning-2512).
+# Same settings, with three differences:
 #
-# Mistral's reasoning template inserts its "think inside [THINK]...[/THINK]"
-# instruction ONLY when no system message is sent, so an experimental prompt
-# replaces it and thinking silently stops (0 thinking tokens in every prompt
-# condition, ~4.6k with no prompt). system_prefix_file puts that instruction
-# back in front of the experimental prompt. Qwen models need nothing here:
-# their thinking is a template switch (enable_thinking), not a system prompt.
+# - system_suffix_file: Mistral's reasoning template inserts its "think inside
+#   [THINK]...[/THINK]" instruction (SYSTEM_PROMPT.txt) ONLY when no system message is
+#   sent, so a study prompt replaces it and thinking stops. The model card says to
+#   append it to a custom system prompt; this puts it after the study prompt, with a
+#   blank line between.
+# - forced_think_end: the model thinks inside [THINK] ... [/THINK], not <think> ... </think>.
+#   run_vllm_sweep.sh picks the mistral_turn reasoning parser for *ministral*reasoning*
+#   (src/vllm_plugins/mistral_turn_parser.py: vLLM's mistral parser, fixed so the
+#   [THINK]...[/THINK] example in Mistral's system prompt doesn't make vLLM put the
+#   thinking in the answer). The parser is what makes vLLM enforce thinking_budget.
+# - request_timeout: long thinking at high concurrency.
 #
-#   bash scripts/start_eval.sh --slot 1 --benchmark social_iqa --model model_ministral_reasoning
-#   bash scripts/run_multiple_prompts.sh --slots 1 --benchmarks social_iqa --model model_ministral_reasoning
+# vLLM must run in HF tokenizer mode, with the model's own tokenizer, so the [THINK] and
+# [/THINK] in the text become the model's control tokens. In the env file:
+#   VLLM_EXTRA_ARGS=--language-model-only --tokenizer-mode hf     (no --tokenizer)
 #
-# Verify after a run: "system_prompt_sent" in the log's config block starts with
-# the preamble, and avg_thinking_tokens in summary.json is > 0.
+#   bash scripts/run_vllm_sweep.sh --env-file <env> --models mistralai/Ministral-3-3B-Reasoning-2512 \
+#     --quantization fp8 --model-cfg model_ministral_reasoning --benchmarks gpqa
+#
+# Check after a run: the header says "Parser : mistral_turn"; "system_prompt_sent" in the
+# log's config block ends with Mistral's text; thinking is non-empty, without [THINK] tags,
+# and thinking_tokens <= thinking_budget + a few. After a forced cut the model sometimes
+# keeps reasoning and writes its own [/THINK]; that text counts as answer (as on every
+# model) and the tag is left in raw_answer so those rows can be counted.
 
-system_prefix_file: data/system_prompts/ministral_reasoning.txt
-
-# model name and port come from .env (MODEL_N / PORT_N)
+system_suffix_file: data/system_prompts/ministral_reasoning.txt
 
 context_window: 32768
 
 enable_thinking: true
 thinking_budget: 15000
+enforce_thinking_budget: true
 max_output_tokens: 10000
+forced_think_end: "[/THINK]"
 
+sampler_semantics: llamacpp
 thinking_temp: 0.6
 nonthinking_temp: 0.1
 top_p: 0.95
 top_k: 20
+min_p: 0.05
 presence_penalty: 1.5
 repetition_penalty: 1.0
 request_timeout: 2400
-send_template_kwargs: false

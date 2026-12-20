@@ -138,6 +138,12 @@ if [[ "$VLLM_REASONING_PARSER" == "auto" ]]; then
     *qwen3*instruct*)                 PARSER="" ;;
     *qwen3*)                          PARSER="qwen3" ;;
     *gemma-4*|*gemma4*)               PARSER="gemma4" ;;
+    # Ministral 3 Reasoning thinks inside [THINK] ... [/THINK]. mistral_turn is vLLM's
+    # mistral parser fixed to ignore the [THINK]...[/THINK] example in Mistral's system
+    # prompt (src/vllm_plugins/mistral_turn_parser.py, loaded below). Use with
+    # --model-cfg model_ministral_reasoning (forces [/THINK]) and --tokenizer-mode hf
+    # in VLLM_EXTRA_ARGS. Ministral Instruct never thinks and gets no parser.
+    *ministral*reasoning*)            PARSER="mistral_turn" ;;
     *)                                PARSER="" ;;
   esac
 elif [[ "$VLLM_REASONING_PARSER" == "none" ]]; then
@@ -148,6 +154,8 @@ fi
 
 MAX_NUM_SEQS=$(( CONCURRENCY > 32 ? CONCURRENCY : 32 ))
 EXTRA_ARGS="$ENV_EXTRA_ARGS${PARSER:+ --reasoning-parser $PARSER}"
+# a parser from src/vllm_plugins (mounted at /vllm_plugins) must be loaded first
+[[ "$PARSER" == "mistral_turn" ]] && EXTRA_ARGS+=" --reasoning-parser-plugin /vllm_plugins/mistral_turn_parser.py"
 
 # Sampling semantics and forced end-of-thinking string from the model config.
 # llamacpp: load the logits processor that reproduces llama.cpp's sampler (the phase-1

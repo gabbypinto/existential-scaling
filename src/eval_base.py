@@ -174,6 +174,22 @@ def sampler_chain(cfg: dict, engine: str) -> str:
 _SRC_DIR = Path(__file__).resolve().parent
 
 
+def _load_system_part(cfg: dict, key: str) -> str:
+    """cfg[key] or the text of cfg[key + "_file"] (relative to src/), stripped."""
+    text = (cfg.get(key) or "").strip()
+    path = cfg.get(f"{key}_file")
+    if path:
+        if text:
+            raise ValueError(f"set {key} or {key}_file, not both")
+        f = Path(path)
+        if not f.is_absolute():
+            f = _SRC_DIR / f
+        if not f.exists():
+            raise FileNotFoundError(f"{key}_file not found: {f}")
+        text = f.read_text(encoding="utf-8").strip()
+    return text
+
+
 def load_system_prefix(cfg: dict) -> str:
     """Text prepended to the experimental system prompt (empty if unset).
 
@@ -182,28 +198,31 @@ def load_system_prefix(cfg: dict) -> str:
     models keep the "think inside [THINK]...[/THINK]" instruction there. Sending
     an experimental prompt replaces it and silently turns thinking off.
     """
-    prefix = (cfg.get("system_prefix") or "").strip()
-    path = cfg.get("system_prefix_file")
-    if path:
-        if prefix:
-            raise ValueError("set system_prefix or system_prefix_file, not both")
-        f = Path(path)
-        if not f.is_absolute():
-            f = _SRC_DIR / f
-        if not f.exists():
-            raise FileNotFoundError(f"system_prefix_file not found: {f}")
-        prefix = f.read_text(encoding="utf-8").strip()
-    return prefix
+    return _load_system_part(cfg, "system_prefix")
+
+
+def load_system_suffix(cfg: dict) -> str:
+    """Text appended to the experimental system prompt (empty if unset).
+
+    Same purpose as load_system_prefix. Mistral's model card for Ministral 3
+    Reasoning says to append its SYSTEM_PROMPT.txt to a custom system prompt.
+    """
+    return _load_system_part(cfg, "system_suffix")
 
 
 def build_system_prompt(cfg: dict) -> str:
-    """Experimental prompt with the model's own preamble in front, if configured."""
+    """Experimental prompt with the model's own preamble before or after it, if configured."""
     experimental = (cfg.get("system_prompt") or "").strip()
     if not experimental:
         return ""          # no system message at all: the template inserts its default
     prefix = load_system_prefix(cfg)
-    separator = cfg.get("system_prefix_separator", "\n\n")
-    return f"{prefix}{separator}{experimental}" if prefix else experimental
+    suffix = load_system_suffix(cfg)
+    prompt = experimental
+    if prefix:
+        prompt = prefix + cfg.get("system_prefix_separator", "\n\n") + prompt
+    if suffix:
+        prompt = prompt + cfg.get("system_suffix_separator", "\n\n") + suffix
+    return prompt
 
 
 def send_template_kwargs(cfg: dict) -> bool:

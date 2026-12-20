@@ -258,6 +258,7 @@ services:
       - HF_TOKEN=${HF_TOKEN}
       - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN}
       # src/vllm_plugins: the llamacpp_sampling logits processor (--logits-processors)
+      # and the mistral_turn reasoning parser (--reasoning-parser-plugin)
       - PYTHONPATH=/vllm_plugins
       # 1Cat-vLLM (V100) switches, passed only if set in the env file; see .env.example.v100
       - VLLM_USE_V2_MODEL_RUNNER

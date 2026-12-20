@@ -97,6 +97,22 @@ bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set controls
 bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set paraphrase
 ```
 
+#### Ministral 3 Reasoning
+
+Use an env file with `VLLM_EXTRA_ARGS=--language-model-only --tokenizer-mode hf` and no `--tokenizer` (the Instruct `.env.ministral` loads the Instruct tokenizer), and `--model-cfg model_ministral_reasoning`:
+
+```bash
+bash scripts/run_vllm_sweep.sh --env-file <env> --models mistralai/Ministral-3-3B-Reasoning-2512 \
+  --quantization fp8 --model-cfg model_ministral_reasoning --benchmarks gpqa
+```
+
+The script picks the `mistral_turn` reasoning parser for this model, which is what makes vLLM enforce `thinking_budget`. It is vLLM's `mistral` parser with one fix (`src/vllm_plugins/mistral_turn_parser.py`, loaded with `--reasoning-parser-plugin`): Mistral's system prompt contains a `[THINK]…[/THINK]` example, and stock vLLM 0.31 reads it as "thinking already ended" and streams the whole reply as the answer. The config forces `[/THINK]` when the budget runs out and appends Mistral's `SYSTEM_PROMPT.txt` (`src/data/system_prompts/ministral_reasoning.txt`) after the study prompt. Check after a run:
+- the header says `Parser : mistral_turn`;
+- `system_prompt_sent` in the log's config block ends with Mistral's text;
+- `thinking` is non-empty, has no `[THINK]` tags, and `thinking_tokens` is not much over `thinking_budget`.
+
+After a forced cut the model sometimes keeps reasoning and then writes its own `[/THINK]`. That text counts as answer, as on every model, and the tag stays in `raw_answer` so those rows can be counted.
+
 ---
 
 ### `grade_bullshit_bench.sh` — LLM judge for BullshitBench
