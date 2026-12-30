@@ -179,7 +179,7 @@ bash scripts/sync_cluster.sh --host mlat_spark_02 --env-file .env.dgx_spark
 
 ### `upload_logs.sh` — push logs to the HF dataset
 
-Uploads `<root>/<benchmark>/<model>/<prompt>/` (and `<root>/<benchmark>/<model>/<set>/<prompt>/` for the other prompt sets) to [MLAT/existential-scaling-logs](https://huggingface.co/datasets/MLAT/existential-scaling-logs) (same layout, repo root) in one commit, via the eval container. Needs `HF_TOKEN` with write access in `.env`. `run_vllm_sweep.sh` does this automatically for its benchmarks when it finishes (not with `--limit`; disable with `--no-upload`). Local logs are kept.
+Uploads `<root>/<benchmark>/<model>/<prompt>/` (and `<root>/<benchmark>/<model>/<set>/<prompt>/` for the other prompt sets) to [MLAT/existential-scaling-logs](https://huggingface.co/datasets/MLAT/existential-scaling-logs) (same layout, repo root) in one commit, via the eval container. Needs `HF_TOKEN` with write access in `.env`. `run_vllm_sweep.sh` uploads automatically when it finishes (not with `--limit`; disable with `--no-upload`), but only the files that sweep wrote (`run_sweep.py --upload-list`, list in `logs/vllm_sweep/upload/`), never the whole model folder: a folder-wide upload also pushes older local copies of the other prompt folders over newer files on HF (in 2026-12 it wiped the judged system-prompt BullshitBench files of Qwen3.5-4B and Qwen3.6-27B; restored from HF history). Prompt folders a sweep skips as already done are not uploaded again. Local logs are kept.
 
 ```bash
 bash scripts/upload_logs.sh --benchmarks gpqa,aime25 --model qwen3-8b

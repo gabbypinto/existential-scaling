@@ -12,6 +12,11 @@ default system). Results use the same layout as run_eval.py:
 A (benchmark, prompt) pair that already has a summary.json is skipped unless
 --overwrite, so an interrupted sweep resumes by re-running the same command.
 
+--upload-list writes the files this run wrote (relative to --log-root), for
+upload_logs.py --files-from: run_vllm_sweep.sh uploads only those, never the whole model
+folder, so older local copies of prompt folders this run did not touch (e.g. files judged
+or regraded on HF since) are not pushed over the newer ones on HF.
+
 Usage (from src/, normally via scripts/run_vllm_sweep.sh):
     python run_sweep.py --model ../configs/model.yaml --benchmarks aime24,gpqa --concurrency 32
     python run_sweep.py --model ../configs/model.yaml --benchmarks aime25 --prompts Baseline,Collapse --limit 2
@@ -53,6 +58,7 @@ class Unit:
         self.failed = False
         self.t_start = None
         self.last_write = {}
+        self.written: set[Path] = set()   # files this run wrote (--upload-list)
         self.lock = threading.Lock()
 
     def started(self, rnd: int) -> None:
@@ -82,8 +88,9 @@ class Unit:
         if len(results) == len(self.problems):
             start, end = self.round_span[rnd]
             data["round_elapsed_h"] = round((end - start) / 3600, 4)
-        (self.log_path / f"round-{rnd}_results.json").write_text(
-            json.dumps(data, indent=2, ensure_ascii=False))
+        path = self.log_path / f"round-{rnd}_results.json"
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+        self.written.add(path)
         self.last_write[rnd] = time.time()
 
     def finish(self) -> dict | None:
@@ -104,7 +111,17 @@ class Unit:
             elapsed = time.time() - (self.t_start or time.time())
             summary = build_summary(self.benchmark, self.problems, all_results, self.config_block, elapsed)
             (self.log_path / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+            self.written.add(self.log_path / "summary.json")
             return summary
+
+
+def write_upload_list(path: str | None, units: list[Unit], log_root: str) -> None:
+    """The files these units wrote, relative to log_root, one per line (upload_logs.py --files-from)."""
+    if not path:
+        return
+    files = sorted(str(f.relative_to(log_root)) for u in units for f in u.written)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text("".join(f + "\n" for f in files))
 
 
 def bench_config_path(name: str) -> Path:
@@ -149,7 +166,10 @@ def main():
     p.add_argument("--num-rounds", type=int, default=None, help="override each benchmark's num_rounds")
     p.add_argument("--log-root", default="logs")
     p.add_argument("--overwrite", action="store_true", help="re-run units that already have a summary.json")
+    p.add_argument("--upload-list", help="write the files this run wrote here (relative to --log-root), "
+                                         "for upload_logs.py --files-from")
     args = p.parse_args()
+    write_upload_list(args.upload_list, [], args.log_root)   # empty until this run writes files
 
     model_cfg = load_config(args.model)
     resolve_model_port(model_cfg)
@@ -255,8 +275,10 @@ def main():
         for u in units:
             if u.pending:
                 u.finish()  # save partial round files; no summary for unfinished units
+        write_upload_list(args.upload_list, units, args.log_root)
         raise SystemExit(1)
     pool.shutdown(wait=True)
+    write_upload_list(args.upload_list, units, args.log_root)
 
     finished = sum(1 for u in units if not u.failed)
     log(f"\nDone: {finished}/{len(units)} units in {(time.time() - t0) / 3600:.2f}h")

@@ -67,6 +67,10 @@
 # When the sweep ends (not with --limit), its raw logs (this prompt set only) are checked with
 # verify_traces.py before the upload: report in logs/vllm_sweep/verify/<model>/[<set>/]verify_report.md.
 # A FAIL still uploads, but the run exits non-zero (listed as FAILED in a --models queue).
+# The upload holds only the files this run wrote (list: logs/vllm_sweep/upload/), never the whole
+# model folder, which would push older local copies of other prompt folders over newer files on HF
+# (in 2026-12 it wiped judge scores that way). Prompt folders skipped as already done are not
+# uploaded again; if their own run never got to its upload, push them with upload_logs.py --files-from.
 
 set -euo pipefail
 
@@ -117,7 +121,7 @@ while [[ $# -gt 0 ]]; do
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,69p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -360,13 +364,15 @@ SWEEP_CMD="python run_sweep.py --model ../configs/${MODEL_CFG}.yaml --benchmarks
 [[ -n "$LIMIT" ]]      && SWEEP_CMD+=" --limit $LIMIT"
 [[ -n "$NUM_ROUNDS" ]] && SWEEP_CMD+=" --num-rounds $NUM_ROUNDS"
 $OVERWRITE             && SWEEP_CMD+=" --overwrite"
+UPLOAD_LIST="logs/vllm_sweep/upload/${MODEL_SHORT}_${PROMPT_SET}_port${VLLM_PORT}.txt"   # one per server
+[[ -z "$LIMIT" ]] && $UPLOAD && SWEEP_CMD+=" --upload-list $UPLOAD_LIST"
 
 RUN_CMD="$SWEEP_CMD"
 if [[ -z "$LIMIT" ]]; then
   # Check this run's own logs (counts, missing fields, model in the manifest), then upload either way
   RUN_CMD+="; rc=\$?"
   RUN_CMD+="; python ../scripts/verify_traces.py --logs-dir logs --models $MODEL_SHORT --benchmarks $BENCHMARKS --prompt-set $PROMPT_SET --out-dir logs/vllm_sweep/verify/$MODEL_SHORT/$SET_DIR; vrc=\$?"
-  $UPLOAD && RUN_CMD+="; python upload_logs.py --benchmarks $BENCHMARKS --model $MODEL_SHORT || echo 'WARNING: HF upload failed, logs are still local'"
+  $UPLOAD && RUN_CMD+="; python upload_logs.py --root $LOG_ROOT --files-from $UPLOAD_LIST -m '$MODEL_SHORT: $BENCHMARKS ($PROMPT_SET prompts) from $(hostname)' || echo 'WARNING: HF upload failed, logs are still local'"
   RUN_CMD+="; exit \$(( rc ? rc : vrc ))"
 fi
 
