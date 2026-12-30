@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Commit and push the generated paper files in the local Overleaf clone (.overleaf/) over Overleaf Git.
 # The scripts write straight into the clone's data/ folder:
-#   data/tables/, data/plots/, data/logs/   scripts/build_paper_tables.py
-#   data/appendix/                          scripts/backend_parity.py
-# Only <dest> is committed; the prose (template.tex etc.) is left alone.
+#   data/tables/, data/logs/   scripts/build_paper_tables.py
+#   data/appendix/             scripts/backend_parity.py
+# Only <dest> is committed; the prose (acl_latex.tex etc.) is left alone.
 #
 # Usage:
 #   bash scripts/sync_overleaf.sh --pull       # clone the project into .overleaf/, or update it (before generating)

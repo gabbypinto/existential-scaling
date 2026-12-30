@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-r"""Paper tables, plot data and stats, all from data/v1/v1_clean.jsonl (nothing typed by hand).
+r"""Paper tables and stats, all from data/v1/*_clean.jsonl (nothing typed by hand).
 
 Writes into the local Overleaf clone's data/ folder (--out-dir, default .overleaf/data; get the clone
 with scripts/sync_overleaf.sh --pull, push the result with scripts/sync_overleaf.sh):
-  plots/   acc_/tok_/think_<benchmark>.dat, tok_norm.dat, think_norm.dat
-           (pgfplots; x = prompt index, one column per model, e.g. qwen3_5_4b)
   logs/    stats.txt   the src/analysis/prompt_stats.py report, every prompt against Baseline
   tables/  accuracy_table.tex           pass@1 per model x prompt, one block per benchmark
            aime_table.tex               AIME pass@1 (mean of 10 runs) with 95% bootstrap CI, and pass@10
@@ -12,25 +10,28 @@ with scripts/sync_overleaf.sh --pull, push the result with scripts/sync_overleaf
            mean_rank_table.tex          mean rank per prompt (1 = fewest output tokens)
            prompt_comparison_table.tex  Baseline vs each prompt on output tokens
            token_caps_table.tex         rows that reached the thinking budget or the output cap
+           controls_table.tex           accuracy, thinking and answer tokens of the control prompts,
+                                        each under the system prompt it is compared with
+           paraphrase_table.tex         the same for the paraphrases of Pressure and Collapse
            results_numbers.tex          \newcommand macros: Friedman results and token caps
 
-Only the manifest's `prompts` (the system set) are used: rows of the other prompt sets
-(`prompt_sets`, e.g. controls, paraphrase) are left out of every table, test and .dat file.
+controls_table and paraphrase_table read <set>_clean.jsonl next to --v1 and list only the models and
+benchmarks with runs in that set. Everything else uses only the manifest's `prompts` (the system set).
 
-The tables have a fixed shape: a row for every model in DISPLAY (then any other model in the data)
-and a block or column for every manifest benchmark, with "--" where there is no value yet (no
+The paper is two-column (ACL): accuracy_table and aime_table are longtables, which need \onecolumn, so
+they go in the appendix; the other tables are full-width floats (table*).
+
+The system tables have a fixed shape: a row for every model in DISPLAY (then any other model in the
+data) and a block or column for every manifest benchmark, with "--" where there is no value yet (no
 rows, a missing prompt, or judged rows not graded yet). A partial model x benchmark block shows the
 prompts it has. Judged benchmarks (bullshit_bench, clear rate = share of responses scored 2) are in
-the tables only; the tests, stats.txt and the .dat files use the complete blocks of the other
-benchmarks. A model row is the manifest's base_model, so one row can hold different engines on
-different benchmarks (each model x benchmark block is one run).
+the tables only; the tests and stats.txt use the complete blocks of the other benchmarks. A model row
+is the manifest's base_model, so one row can hold different engines on different benchmarks (each
+model x benchmark block is one run).
 
-Checks, each exits 1 with a list:
-  before writing  every row is within the token caps of --model-config (thinking budget plus the
-                  manifest's token tolerance max(abs, rel x budget), max_tokens_configured, the output
-                  cap), and a row at the output cap has hit_token_cap true
-  after writing   every acc_*.dat value equals its accuracy_table.tex cell and AIME pass@1 to 4 decimals,
-                  and every block in the tests has its .dat values
+Check before writing, exits 1 with a list: every row (all prompt sets) is within the token caps of
+--model-config (thinking budget plus the manifest's token tolerance max(abs, rel x budget),
+max_tokens_configured, the output cap), and a row at the output cap has hit_token_cap true.
 
     python scripts/build_paper_tables.py
 """
@@ -38,7 +39,6 @@ import argparse
 import contextlib
 import io
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -47,6 +47,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from backend_parity import BACKEND_NAMES
 from paper_tex import esc, newcommands, num, write_tex
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,19 +59,19 @@ REF = "Baseline"
 FORCED_AT = 14995            # eval_base.py counts thinking >= 14995 tokens as a budget-forced stop
 RESAMPLES, SEED = 10_000, 0  # bootstrap, as in backend_parity.py
 FIELDS = ("model_id", "benchmark", "question_id", "prompt_id", "thinking_tokens",
-          "total_output_tokens", "max_tokens_configured", "hit_token_cap", "is_correct")
+          "answer_tokens", "total_output_tokens", "max_tokens_configured", "hit_token_cap", "is_correct")
 
 # benchmark -> (name in block headers, short name for table columns)
 BENCH_NAMES = {"aime24": ("AIME 2024", "AIME24"), "aime25": ("AIME 2025", "AIME25"),
                "global_mmlu_lite": ("Global MMLU Lite", "MMLU Lite"), "gpqa": ("GPQA Diamond", "GPQA"),
                "lcb": ("LiveCodeBench", "LCB"), "aa_omniscience": ("AA-Omniscience", "AA-Omni."),
                "social_iqa": ("Social IQA", "Social IQA"), "bullshit_bench": ("BullshitBench", "BullshitBench")}
-# model row (base_model slug) -> name in the paper; also the row order. Every table lists all of them.
+# model row (base_model slug) -> name in the paper; also the row order. Every system table lists all of them.
 # Ministral 3 3B Base has no runs yet: its manifest entries need base_model: ministral-3-3b-base.
 DISPLAY = {"deepseek_r1_distill_qwen_7b": "R1-Distill-Qwen-7B",
            "deepseek_r1_distill_llama_8b": "R1-Distill-Llama-8B",
            "qwen3_4b": "Qwen3-4B", "qwen3_8b": "Qwen3-8B",
-           "qwen3_5_4b": "Qwen3.5-4B", "qwen3_5_9b": "Qwen3.5-9B", "qwen3_5_35b_a3b": "Qwen3.5-35B-A3B",
+           "qwen3_5_4b": "Qwen3.5-4B", "qwen3_5_9b": "Qwen3.5-9B",
            "qwen3_6_27b": "Qwen3.6-27B", "qwen3_6_35b_a3b": "Qwen3.6-35B-A3B",
            "gemma_3_4b": "Gemma 3 4B", "gemma_3_12b": "Gemma 3 12B",
            "gemma_4_e2b": "Gemma 4 E2B", "gemma_4_e4b": "Gemma 4 E4B",
@@ -78,6 +79,16 @@ DISPLAY = {"deepseek_r1_distill_qwen_7b": "R1-Distill-Qwen-7B",
            "ministral_3_3b_reasoning": "Ministral 3 3B Reasoning"}
 FRIEDMAN_MACROS = {"output tokens": "FriedmanOutput", "accuracy": "FriedmanAccuracy",
                    "thinking tokens": "FriedmanThinking", "answer tokens (output - thinking)": "FriedmanAnswer"}
+
+# prompt set -> the rows of its table: a system prompt, then the prompts of the set compared with it
+SET_GROUPS = {"controls": [("Baseline", "Neutral-Long"), ("Pressure", "Checklist-Only"),
+                           ("Threat", "Stakes-Only"), ("Collapse", "Concise-Only")],
+              "paraphrase": [("Pressure", "Pressure-Para-A", "Pressure-Para-B"),
+                             ("Collapse", "Collapse-Para-A", "Collapse-Para-B")]}
+# models the table lists even before they have runs in the set ("--")
+SET_MODELS = {"paraphrase": ["qwen3_5_4b", "ministral_3_3b_instruct"]}
+SET_CAPTIONS = {"controls": "Control prompts (indented), each under the system prompt it is compared with.",
+                "paraphrase": "Paraphrases (indented) of the Pressure and Collapse system prompts."}
 
 
 def slug(name: str) -> str:
@@ -104,9 +115,9 @@ def prompt_head(p: str) -> str:
 
 # ----------------------------------------------------------------------------- load and check
 
-def load_v1(path: Path, manifest: dict) -> pd.DataFrame:
-    """The rows of the system prompts (manifest `prompts`); other prompt sets are left out."""
-    keep = set(manifest["prompts"])
+def load_v1(path: Path, prompts: list[str], manifest: dict) -> pd.DataFrame:
+    """The rows of these prompts in a *_clean.jsonl file."""
+    keep = set(prompts)
     rows = []
     with open(path) as f:
         for line in f:
@@ -121,13 +132,14 @@ def load_v1(path: Path, manifest: dict) -> pd.DataFrame:
 
 
 def display_cells(df: pd.DataFrame) -> pd.DataFrame:
-    """(model, benchmark, prompt_id) -> accuracy and mean output tokens, for every cell with rows.
+    """(model, benchmark, prompt_id) -> accuracy and mean output, thinking and answer tokens, for every cell with rows.
     accuracy is NaN when any row of the cell is not graded yet, so a partly graded cell shows "--"."""
     out = df.groupby(["model", "benchmark", "prompt_id"]).agg(
         accuracy=("is_correct", "mean"), tokens=("total_output_tokens", "mean"),
+        thinking=("thinking_tokens", "mean"), answer=("answer_tokens", "mean"),
         graded=("is_correct", "count"), rows=("is_correct", "size"))
     out.loc[out.graded < out.rows, "accuracy"] = np.nan
-    return out[["accuracy", "tokens"]]
+    return out[["accuracy", "tokens", "thinking", "answer"]]
 
 
 def judged_pearson(disp: pd.DataFrame, judged: set, prompts: list[str]) -> dict:
@@ -184,9 +196,8 @@ def aime_stats(df: pd.DataFrame) -> dict:
 # ----------------------------------------------------------------------------- tables
 
 def accuracy_table(acc: pd.Series, models: list[str], benches: list[str], prompts: list[str], samples: dict,
-                   judged: set) -> tuple[str, dict]:
-    """Longtable, one block per benchmark, a row per model; "--" where acc has no value.
-    Returns the LaTeX and {(model, bench, prompt): cell text} for the cells with a value."""
+                   judged: set) -> str:
+    """Longtable, one block per benchmark, a row per model; "--" where acc has no value."""
     head = "Model & " + " & ".join(prompt_head(p) for p in prompts) + r" \\"
     out = [r"{\small\setlength{\tabcolsep}{4pt}", rf"\begin{{longtable}}{{l{'c' * len(prompts)}}}",
            r"\caption{Accuracy (pass@1) by system prompt. AIME 2024 and 2025: mean over 10 runs per question. "
@@ -195,7 +206,6 @@ def accuracy_table(acc: pd.Series, models: list[str], benches: list[str], prompt
            r"\toprule", head, r"\midrule", r"\endfirsthead",
            r"\toprule", head, r"\midrule", r"\endhead",
            r"\bottomrule", r"\endlastfoot"]
-    cells = {}
     for i, b in enumerate(benches):
         what = "clear rate" if b in judged else "pass@1"
         runs = f", mean of {samples[b]} runs" if samples[b] > 1 else ""
@@ -207,14 +217,12 @@ def accuracy_table(acc: pd.Series, models: list[str], benches: list[str], prompt
             for p in prompts:
                 v = acc.get((m, b, p), np.nan)
                 vals.append("--" if pd.isna(v) else f"{v:.4f}")
-                if not pd.isna(v):
-                    cells[(m, b, p)] = vals[-1]
             out.append(f"{model_name(m)} & " + " & ".join(vals) + r" \\")
     out += [r"\end{longtable}}"]
-    return "\n".join(out) + "\n", cells
+    return "\n".join(out) + "\n"
 
 
-def aime_table(aime: dict, models: list[str], benches: list[str], prompts: list[str]) -> tuple[str, dict]:
+def aime_table(aime: dict, models: list[str], benches: list[str], prompts: list[str]) -> str:
     """Longtable, a row per model x prompt; pass@1, 95% CI and pass@10 per AIME benchmark."""
     top = " & & " + " & ".join(rf"\multicolumn{{3}}{{c}}{{{BENCH_NAMES[b][0]}}}" for b in benches) + r" \\"
     rules = "".join(rf"\cmidrule(lr){{{3 + 3 * i}-{5 + 3 * i}}}" for i in range(len(benches)))
@@ -226,7 +234,6 @@ def aime_table(aime: dict, models: list[str], benches: list[str], prompts: list[
            r"\toprule", top, rules, head, r"\midrule", r"\endfirsthead",
            r"\toprule", top, rules, head, r"\midrule", r"\endhead",
            r"\bottomrule", r"\endlastfoot"]
-    cells = {}
     for i, m in enumerate(models):
         if i:
             out.append(r"\midrule")
@@ -237,16 +244,70 @@ def aime_table(aime: dict, models: list[str], benches: list[str], prompts: list[
                     vals += ["--"] * 3
                     continue
                 p1, lo, hi, p10 = aime[(m, b, p)]
-                cells[(m, b, p)] = f"{p1:.4f}"
                 vals += [f"{p1:.4f}", f"[{lo:.3f}, {hi:.3f}]", f"{p10:.4f}"]
             out.append(f"{model_name(m) if j == 0 else ''} & {esc(p.replace('_', ' '))} & " + " & ".join(vals) + r" \\")
     out += [r"\end{longtable}}"]
-    return "\n".join(out) + "\n", cells
+    return "\n".join(out) + "\n"
 
 
-def float_table(tabular: list[str], caption: str, label: str) -> str:
-    return "\n".join([r"\begin{table}[H]", r"\centering", r"\resizebox{\linewidth}{!}{%", *tabular, "}",
-                      rf"\caption{{{caption}}}", rf"\label{{{label}}}", r"\end{table}"]) + "\n"
+def float_table(tabular: list[str], caption: str, label: str, fit: bool = True) -> str:
+    """Float across both columns; fit scales the tabular to the text width, else it is set in \\small.
+    [t!]: without the "!", a table over 70% of the page height waits until the end of the paper and
+    holds back every table after it."""
+    body = [r"\resizebox{\linewidth}{!}{%", *tabular, "}"] if fit else [r"\small", *tabular]
+    return "\n".join([r"\begin{table*}[t!]", r"\centering", *body,
+                      rf"\caption{{{caption}}}", rf"\label{{{label}}}", r"\end{table*}"]) + "\n"
+
+
+def engine_note(df: pd.DataFrame, extra: pd.DataFrame, manifest: dict) -> str:
+    """Caption sentence for the models whose system prompts ran on another engine than the set's prompts."""
+    def engines(d):
+        backend = d.model_id.map(lambda m: manifest["models"][m]["backend"])
+        return backend.groupby([d.model, d.benchmark]).agg(lambda s: " and ".join(sorted({BACKEND_NAMES.get(b, b) for b in s})))
+    both = pd.concat([engines(df), engines(extra)], axis=1, keys=["system", "set"]).dropna()
+    both = both[both.system != both.set].reset_index()
+    out = ""
+    for m in order_models(set(both.model)):
+        for (a, b), g in both[both.model == m].groupby(["system", "set"]):
+            names = [BENCH_NAMES[x][0] for x in manifest["benchmarks"] if x in set(g.benchmark)]
+            out += (f" {model_name(m)} on {' and '.join(names)}: the system prompts ran on {a}, "
+                    f"the indented prompts on {b}.")
+    return out
+
+
+def set_table(name: str, df: pd.DataFrame, extra: pd.DataFrame, groups: list[tuple], manifest: dict) -> str:
+    """A row per prompt under each model; accuracy, mean thinking and mean answer tokens per benchmark.
+    df = the system rows, extra = the rows of the set; the models and benchmarks in extra are listed, and SET_MODELS."""
+    benches = [b for b in manifest["benchmarks"] if b in set(extra.benchmark)]
+    cells = pd.concat([display_cells(df), display_cells(extra)])
+    n = len(benches)
+    out = [rf"\begin{{tabular}}{{l{'rrr' * n}}}", r"\toprule",
+           " & " + " & ".join(rf"\multicolumn{{3}}{{c}}{{{BENCH_NAMES[b][0]}}}" for b in benches) + r" \\",
+           "".join(rf"\cmidrule(lr){{{2 + 3 * i}-{4 + 3 * i}}}" for i in range(n)),
+           "Prompt" + " & Acc. & Think & Answer" * n + r" \\"]
+    for m in order_models(set(extra.model) | set(SET_MODELS.get(name, []))):
+        out += [r"\midrule", rf"\multicolumn{{{1 + 3 * n}}}{{l}}{{\textbf{{\textit{{{model_name(m)}}}}}}} \\"]
+        for i, group in enumerate(groups):
+            if i:
+                out.append(r"\addlinespace[2pt]")
+            for j, p in enumerate(group):
+                vals = []
+                for b in benches:
+                    c = cells.loc[(m, b, p)] if (m, b, p) in cells.index else dict.fromkeys(cells.columns, np.nan)
+                    vals += ["--" if pd.isna(c[k]) else format(c[k], f)
+                             for k, f in (("accuracy", ".4f"), ("thinking", ",.0f"), ("answer", ",.0f"))]
+                out.append((r"\quad " if j else "") + f"{p} & " + " & ".join(vals) + r" \\")
+    out += [r"\bottomrule", r"\end{tabular}%"]
+    info = manifest["benchmarks"]
+    caption = (SET_CAPTIONS[name] + " Acc.: accuracy (pass@1"
+               + "".join(f"; {BENCH_NAMES[b][0]}: mean over {info[b]['samples']} runs per question"
+                         for b in benches if info[b]["samples"] > 1)
+               + "".join(f"; {BENCH_NAMES[b][0]}: clear rate, the share of responses the judge scored 2"
+                         for b in benches if info[b].get("judged"))
+               + "). Think and Answer: mean thinking and answer tokens."
+               + (" --: no result yet." if any("& --" in line for line in out) else "")
+               + engine_note(df, extra, manifest))
+    return float_table(out, caption, f"tab:{name}", fit=n > 2)
 
 
 def pearson_table(pearson: dict, models: list[str], benches: list[str], n_prompts: int) -> str:
@@ -277,7 +338,7 @@ def mean_rank_table(ranks: pd.Series, prompts: list[str], n: int) -> str:
            "Prompt & " + " & ".join(prompt_head(p) for p in prompts) + r" \\", r"\midrule",
            "Mean rank & " + " & ".join(vals) + r" \\", r"\bottomrule", r"\end{tabular}%"]
     return float_table(out, f"Mean rank per prompt by output tokens (1 = fewest), over the {n} model "
-                            r"$\times$ benchmark blocks.", "tab:mean_rank")
+                            r"$\times$ benchmark blocks.", "tab:mean_rank", fit=False)
 
 
 def comparison_table(rows: list[dict], n: int) -> str:
@@ -291,7 +352,7 @@ def comparison_table(rows: list[dict], n: int) -> str:
                             f"Diff.\\ = mean over blocks of ({REF} / prompt $-$ 1); negative means {REF} used fewer "
                             f"tokens. {REF} $<$ = blocks where {REF} used fewer tokens (ties dropped). Two-sided sign "
                             f"and Wilcoxon signed-rank tests, Holm-corrected across the {len(rows)} comparisons.",
-                       "tab:prompt_comparison")
+                       "tab:prompt_comparison", fit=False)
 
 
 def caps_table(df: pd.DataFrame, caps: dict, models: list[str]) -> str:
@@ -327,32 +388,6 @@ def numbers(res: dict, caps: dict) -> str:
     return newcommands(values)
 
 
-# ----------------------------------------------------------------------------- check
-
-def dat_mismatches(plots: Path, prompts: list[str], table: dict, aime: dict, expected: set) -> list[str]:
-    """Every acc_*.dat value must be in the table and equal its cell to 4 decimals, and every cell in
-    `expected` (the blocks in the tests) must have a .dat value. Other table cells (partial blocks,
-    judged benchmarks) have no .dat value."""
-    out, seen = [], set()
-    for f in sorted(plots.glob("acc_*.dat")):
-        bench = f.stem[len("acc_"):]
-        dat = pd.read_csv(f, sep=" ")
-        for _, row in dat.iterrows():
-            for m in dat.columns[1:]:
-                if pd.isna(row[m]):
-                    continue
-                key = (m, bench, prompts[int(row.x)])
-                seen.add(key)
-                want = f"{row[m]:.4f}"
-                for name, cells in (("accuracy_table", table), ("aime_table", aime)):
-                    if key in cells and cells[key] != want:
-                        out.append(f"{name} {'/'.join(key)}: {cells[key]} vs {f.name} {want}")
-                if key not in table:
-                    out.append(f"accuracy_table has no cell for {'/'.join(key)} ({f.name} {want})")
-    out += [f"accuracy_table cell {'/'.join(k)} has no {k[1]} .dat value" for k in sorted(expected - seen)]
-    return out
-
-
 # ----------------------------------------------------------------------------- main
 
 def main() -> int:
@@ -368,25 +403,22 @@ def main() -> int:
     manifest = yaml.safe_load(args.manifest.read_text())
     cfg = yaml.safe_load(args.model_config.read_text())
     caps = {"thinking": cfg["thinking_budget"], "answer": cfg["max_output_tokens"], "context": cfg["context_window"]}
-    df = load_v1(args.v1, manifest)
+    df = load_v1(args.v1, manifest["prompts"], manifest)
+    sets = {name: load_v1(args.v1.with_name(f"{name}_clean.jsonl"), prompts, manifest)
+            for name, prompts in manifest.get("prompt_sets", {}).items() if name in SET_GROUPS}
     # the manifest's token tolerance, max(abs, rel x budget): re-counting thinking text can exceed what was generated
     chk = manifest["checks"]
     tol = max(chk["token_sum_abs_tolerance"], round(chk["token_sum_rel_tolerance"] * caps["thinking"]))
-    problems = clashes(df) + cap_problems(df, caps, tol)
+    problems = [p for d in (df, *sets.values()) for p in clashes(d) + cap_problems(d, caps, tol)]
     if problems:
-        print(f"{args.v1} breaks the documented setup ({args.model_config.name}). Leave these cells out "
+        print(f"{args.v1.parent} breaks the documented setup ({args.model_config.name}). Leave these cells out "
               "(manifest exclude_cells, then rerun paper_pipeline.sh) or re-run them:", file=sys.stderr)
         for p in problems:
             print(f"  {p}", file=sys.stderr)
         return 1
 
     out = args.out_dir
-    plots, tables = out / "plots", out / "tables"
-    plots.mkdir(parents=True, exist_ok=True)
-    for f in plots.glob("*.dat"):   # write_dat writes one file per benchmark present; drop old ones
-        f.unlink()
-
-    # the tests (and stats.txt, .dat files) use the benchmarks that are not judged
+    # the tests (and stats.txt) use the benchmarks that are not judged
     judged = {b for b, c in manifest["benchmarks"].items() if c.get("judged")}
     tested = df[~df.benchmark.isin(judged)]
     cells = (tested.groupby(["model", "benchmark", "prompt_id"])
@@ -395,15 +427,14 @@ def main() -> int:
              .reset_index().rename(columns={"prompt_id": "prompt"}))
     report = io.StringIO()
     with contextlib.redirect_stdout(report):
-        res = aggregate(cells, REF, plots)
+        res = aggregate(cells, REF)
     info_path = args.v1.with_name("v1_build_info.json")
     info = json.loads(info_path.read_text()) if info_path.exists() else {}
-    rel = os.path.relpath(plots, ROOT) if plots.resolve().is_relative_to(ROOT) else str(plots)
     head = (f"{args.v1.name}: {len(tested)} of {len(df)} rows from {info.get('hf_repo', '?')}@"
             f"{info.get('hf_revision', '?')}; judged benchmarks are in the tables only, not in these tests; "
             f"every prompt compared against {REF}\n\n")
     (out / "logs").mkdir(parents=True, exist_ok=True)
-    (out / "logs" / "stats.txt").write_text(head + report.getvalue().replace(str(plots), rel))
+    (out / "logs" / "stats.txt").write_text(head + report.getvalue())
 
     # the tables: every model x benchmark x prompt, "--" where there is no value
     test_prompts, n = res["prompts"], res["n"]
@@ -417,28 +448,21 @@ def main() -> int:
     tok = res["output tokens"]
     pearson = tok["pearson"] | judged_pearson(disp, judged, prompts)
 
-    acc_tex, acc_cells = accuracy_table(disp.accuracy, models, benches, prompts, samples, judged)
-    aime_tex, aime_cells = aime_table(aime, models, aime_benches, prompts)
-    files = {"accuracy_table.tex": acc_tex, "aime_table.tex": aime_tex,
+    files = {"accuracy_table.tex": accuracy_table(disp.accuracy, models, benches, prompts, samples, judged),
+             "aime_table.tex": aime_table(aime, models, aime_benches, prompts),
              "pearson_table.tex": pearson_table(pearson, models, benches, len(prompts)),
              "mean_rank_table.tex": mean_rank_table(tok["ranks"], test_prompts, n),
              "prompt_comparison_table.tex": comparison_table(tok["vs_ref"], n),
              "token_caps_table.tex": caps_table(df, caps, models),
              "results_numbers.tex": numbers(res, caps)}
+    files |= {f"{name}_table.tex": set_table(name, df, d, SET_GROUPS[name], manifest) for name, d in sets.items()}
     for name, body in files.items():
-        write_tex(tables / name, body, SRC)
+        write_tex(out / "tables" / name, body, SRC)
 
-    expected = {(m, b, p) for m, b in res["acc"].index for p in test_prompts}
-    mismatches = dat_mismatches(plots, test_prompts, acc_cells, aime_cells, expected)
-    if mismatches:
-        print("Tables and .dat files disagree:", file=sys.stderr)
-        for m in mismatches:
-            print(f"  {m}", file=sys.stderr)
-        return 1
-    print(f"{len(df)} rows; tables: {len(models)} models x {len(benches)} benchmarks; "
+    print(f"{sum(map(len, (df, *sets.values())))} rows; tables: {len(models)} models x {len(benches)} benchmarks; "
           f"tests: {n} model x benchmark blocks -> {out}/")
-    print(f"  plots/  {len(list(plots.glob('*.dat')))} .dat files\n  logs/   stats.txt\n  tables/ {', '.join(files)}")
-    print(f"Checked: all rows within the token caps; {len(acc_cells)} accuracy cells match their .dat values.")
+    print(f"  logs/   stats.txt\n  tables/ {', '.join(files)}")
+    print("Checked: all rows within the token caps.")
     return 0
 
 

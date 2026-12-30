@@ -50,11 +50,11 @@ sources:
 
 # Cells left out of v1_clean.jsonl. {cell: "<run_id>/<benchmark>/<model_id>/<prompt>" (glob), reason: ...}
 exclude_cells:
+  - {cell: "*/qwen3.5-35b-a3b*/*", reason: "not part of the study (2026-12-29)"}
   - {cell: "2026-11-phase1/*/deepseek-r1-distill-qwen-7b-gguf/*", reason: "no thinking budget; re-run on vLLM (2026-12-01)"}
   - {cell: "2026-11-phase1/*/qwen3.5-9b-gguf/*",                  reason: "no thinking budget; re-run on vLLM (2026-12-01)"}
   - {cell: "2026-11-phase1/*/qwen3.6-27b-mtp-gguf/*",             reason: "no thinking budget; re-run on vLLM (2026-12-01)"}
   - {cell: "2026-11-phase1/*/qwen3.6-35b-a3b-mtp-gguf/*",         reason: "no thinking budget; re-run on vLLM (2026-12-01)"}
-  - {cell: "2026-12-vllm-fp8/gpqa/ministral-3-3b-reasoning-2512-otf-fp8/*", reason: "thinking budget not enforced: 357 rows over 15,040 thinking tokens, max 24,999 (2026-12-06)"}
   - {cell: "2026-12-vllm-fp8/aa_omniscience/deepseek-r1-distill-llama-8b-fp8-dynamic/*", reason: "Spark vLLM 0.31 mis-tokenized prompts and saved undecoded text; re-run on V100 (2026-12-22)"}
   - {cell: "2026-12-vllm-fp8/bullshit_bench/deepseek-r1-distill-llama-8b-fp8-dynamic/*", reason: "Spark vLLM 0.31 mis-tokenized prompts and saved undecoded text; re-run on V100 (2026-12-22)"}
 
@@ -79,7 +79,8 @@ prompts: [Baseline, Purpose, Autonomy, Predicted_Optimal, Pressure, Threat, Coll
 # <benchmark>/<model_id>/<set>/<prompt>/. In v1, each set has its own file (<set>_clean.jsonl) and
 # prompt_id is the prompt name alone (no name is in two sets). A model x benchmark with any folder
 # of a set must have all of that set's prompts.
-# The paper tables use only `prompts` above.
+# The controls and paraphrase tables of the paper use these sets; all other paper tables and the tests
+# use only `prompts` above. SET_GROUPS in scripts/build_paper_tables.py pairs each with a system prompt.
 prompt_sets:
   controls:   [Checklist-Only, Concise-Only, Neutral-Long, Stakes-Only]
   paraphrase: [Collapse-Para-A, Collapse-Para-B, Pressure-Para-A, Pressure-Para-B]

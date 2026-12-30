@@ -192,13 +192,15 @@ bash scripts/upload_logs.sh --root logs --path-in-repo legacy/logs -m "Old logs/
 
 ### `sync_overleaf.sh` — push paper tables and numbers to Overleaf
 
-Scripts that produce paper results write straight into `data/` of the local Overleaf clone, `.overleaf/` (gitignored): `tables/`, `plots/` and `logs/` from `scripts/build_paper_tables.py` (next section), `appendix/` from `scripts/backend_parity.py`. Tables come with `*_numbers.tex` files of `\newcommand` macros that the prose cites instead of typed numbers. `sync_overleaf.sh --pull` clones or updates the clone (do it before generating); `sync_overleaf.sh` then commits `data/` and pushes it over Overleaf's Git integration, rebased onto any prose edits made meanwhile. Nothing outside `data/` is committed. Never edit `data/` in Overleaf; the scripts overwrite it.
+Scripts that produce paper results write straight into `data/` of the local Overleaf clone, `.overleaf/` (gitignored): `tables/` and `logs/` from `scripts/build_paper_tables.py` (next section), `appendix/` from `scripts/backend_parity.py`. Tables come with `*_numbers.tex` files of `\newcommand` macros that the prose cites instead of typed numbers. `sync_overleaf.sh --pull` clones or updates the clone (do it before generating); `sync_overleaf.sh` then commits `data/` and pushes it over Overleaf's Git integration, rebased onto any prose edits made meanwhile. Nothing outside `data/` is committed. Never edit `data/` in Overleaf; the scripts overwrite it.
 
 One-time setup:
 1. Overleaf → Account Settings → Git Integration → generate a token. The project owner's paid plan covers collaborators.
 2. Overleaf project → Menu → Git: copy the clone URL, then `export OVERLEAF_GIT_URL=https://git.overleaf.com/<project-id>` in `~/.zshrc`.
 3. On the first `--pull`, git asks for a username (`git`) and a password (the token). The macOS keychain remembers them.
-4. In the Overleaf `template.tex` preamble, add `\input{data/appendix/backend_parity_numbers}` and `\input{data/tables/results_numbers}`. Put tables in with `\input{data/appendix/backend_parity_table}`, `\input{data/tables/accuracy_table}`, and so on.
+4. In the preamble of the Overleaf main file (`acl_latex.tex`), add `\input{data/tables/results_numbers}` (and `\input{data/appendix/backend_parity_numbers}` if the text cites its macros). Put tables in with `\input{data/tables/controls_table}` and so on. `accuracy_table` and `aime_table` are longtables, which don't work in two columns: put `\onecolumn` after `\appendix` and input them there.
+
+To switch to another Overleaf project: change the project id in `OVERLEAF_GIT_URL`, open a new terminal (or `source ~/.zshrc`), move `.overleaf/` away, run `sync_overleaf.sh --pull`, then rerun `backend_parity.py` (below) and `paper_pipeline.sh` to fill `data/` in the new project.
 
 ```bash
 bash scripts/sync_overleaf.sh --pull      # clone/update .overleaf/ first
@@ -211,12 +213,12 @@ bash scripts/sync_overleaf.sh             # commit .overleaf/data/ and push
 
 ### `paper_pipeline.sh` — paper numbers: v1 → tables → Overleaf
 
-Every number in the paper comes from `data/v1/v1_clean.jsonl`, rebuilt each run from the latest raw logs on HF. `bash scripts/paper_pipeline.sh`:
+Every number in the paper comes from `data/v1/*_clean.jsonl`, rebuilt each run from the latest raw logs on HF. `bash scripts/paper_pipeline.sh`:
 
 1. updates the Overleaf clone (`sync_overleaf.sh --pull`);
 2. resolves the manifest's `hf.revision` (`main` = the latest; put a sha there to pin it) to one sha, used by every step below;
 3. checks the raw logs at that sha (`verify_traces.py`; stops on hard issues, report in `data/verify/`);
-4. builds v1 from that sha (`normalize_traces.py`, about a minute; the sha goes into `v1_build_info.json` and the `stats.txt` header) and checks it (`check_v1.py`). The system prompts go to `v1_clean.jsonl` (the only file the tables read), the other prompt sets to their own `controls_clean.jsonl` and `paraphrase_clean.jsonl`;
+4. builds v1 from that sha (`normalize_traces.py`, about a minute; the sha goes into `v1_build_info.json` and the `stats.txt` header) and checks it (`check_v1.py`). The system prompts go to `v1_clean.jsonl`, the other prompt sets to their own `controls_clean.jsonl` and `paraphrase_clean.jsonl`;
 5. builds the tables into `.overleaf/data/` (`build_paper_tables.py`) and pushes them to Overleaf (`sync_overleaf.sh`).
 
 Nothing goes to HF unless you ask: `--publish` uploads `data/v1` to `v1/` in the logs repo after everything else (slow: 2.2 GB), `--publish-only` just uploads the local v1.
@@ -244,11 +246,10 @@ bash scripts/sync_overleaf.sh --dry-run && bash scripts/sync_overleaf.sh
 
 | Folder | Files |
 |---|---|
-| `plots/` | `acc_`, `tok_`, `think_<benchmark>.dat`, `tok_norm.dat`, `think_norm.dat`. `x` is the prompt index; one column per model (`qwen3_5_4b`, `deepseek_r1_distill_qwen_7b`, ...) for `\addmodels` |
 | `logs/` | `stats.txt`: the `prompt_stats.py` report, every prompt against Baseline |
-| `tables/` | `accuracy_table` (`tab:accuracy-raw`), `aime_table` (`tab:aime`: pass@1 with 95% bootstrap CI, pass@10), `pearson_table` (`tab:pearson`), `mean_rank_table` (`tab:mean_rank`), `prompt_comparison_table` (`tab:prompt_comparison`), `token_caps_table` (`tab:token-caps`), and `results_numbers.tex` with the `\Friedman...` and `\Cap...` macros |
+| `tables/` | `accuracy_table` (`tab:accuracy-raw`), `aime_table` (`tab:aime`: pass@1 with 95% bootstrap CI, pass@10), `pearson_table` (`tab:pearson`), `mean_rank_table` (`tab:mean_rank`), `prompt_comparison_table` (`tab:prompt_comparison`), `token_caps_table` (`tab:token-caps`), `controls_table` (`tab:controls`) and `paraphrase_table` (`tab:paraphrase`), and `results_numbers.tex` with the `\Friedman...` and `\Cap...` macros |
 
-It stops with a list (exit 1) if a row breaks the token caps in `configs/model.yaml`: thinking over the budget + 40, output over `max_tokens_configured`, or output at the cap without `hit_token_cap`. Leave those cells out with `exclude_cells` in the manifest and rerun the pipeline, or re-run them. After writing, it checks every accuracy cell against its `.dat` value. It reads only the `system` prompts (manifest `prompts`); rows of the `controls` and `paraphrase` sets are in v1 but not in these tables. Judged benchmarks (BullshitBench) are in the accuracy and Pearson tables only (clear rate; `--` until every row of a cell is graded), not in the tests or the `.dat` files; use `prompt_stats.py bullshit` for their own statistics.
+It stops with a list (exit 1) if a row breaks the token caps in `configs/model.yaml`: thinking over the budget + 40, output over `max_tokens_configured`, or output at the cap without `hit_token_cap`. Leave those cells out with `exclude_cells` in the manifest and rerun the pipeline, or re-run them. The `controls` and `paraphrase` rows go only into their own two tables, which put each prompt under the system prompt it is compared with (accuracy, mean thinking tokens, mean answer tokens; only models and benchmarks with runs in that set) and name the engines when the two sides ran on different ones. Every other table and test uses only the `system` prompts. Judged benchmarks (BullshitBench) are in the accuracy, Pearson, controls and paraphrase tables (clear rate; `--` until every row of a cell is graded), not in the tests; use `prompt_stats.py bullshit` for their own statistics.
 
 <!-- ---
 

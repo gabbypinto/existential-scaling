@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Latest raw logs on HF -> verify -> v1_clean.jsonl -> check -> paper tables, plot data and stats in
-# the Overleaf clone's data/ -> Overleaf.
+# Latest raw logs on HF -> verify -> data/v1/*_clean.jsonl -> check -> paper tables and stats in the
+# Overleaf clone's data/ -> Overleaf. The Overleaf project is the one .overleaf/ is a clone of; to
+# switch projects see guides/usage.md (sync_overleaf.sh).
 #
 # Usage:
 #   bash scripts/paper_pipeline.sh                 # the whole chain on the latest HF revision
