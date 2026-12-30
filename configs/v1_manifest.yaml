@@ -1,9 +1,10 @@
 # After new uploads:
 #   bash scripts/paper_pipeline.sh  does all of this on the latest HF revision (one sha for every step):
 #   1. python scripts/verify_traces.py     checks the raw logs (latest HF revision; prints its sha)
-#   2. python scripts/normalize_traces.py  builds data/v1/v1_clean.jsonl from hf.revision below
-#                                          (or --revision <sha>); the sha used goes into v1_build_info.json
-#   3. python scripts/check_v1.py          checks v1_clean.jsonl (duplicates, counts, token sums)
+#   2. python scripts/normalize_traces.py  builds data/v1/ from hf.revision below (or --revision <sha>):
+#                                          v1_clean.jsonl (system prompts) and <set>_clean.jsonl per
+#                                          prompt_sets entry; the sha used goes into v1_build_info.json
+#   3. python scripts/check_v1.py          checks every data/v1/*_clean.jsonl (duplicates, counts, token sums)
 # verify_traces.py reads only benchmarks, prompts, prompt_sets, prompt_aliases, models and checks.
 # normalize_traces.py reads everything; sources / exclude_cells / supersede decide which
 # folders go into v1. A new model folder needs a line under `models`; its name ending
@@ -54,6 +55,8 @@ exclude_cells:
   - {cell: "2026-11-phase1/*/qwen3.6-27b-mtp-gguf/*",             reason: "no thinking budget; re-run on vLLM (2026-12-01)"}
   - {cell: "2026-11-phase1/*/qwen3.6-35b-a3b-mtp-gguf/*",         reason: "no thinking budget; re-run on vLLM (2026-12-01)"}
   - {cell: "2026-12-vllm-fp8/gpqa/ministral-3-3b-reasoning-2512-otf-fp8/*", reason: "thinking budget not enforced: 357 rows over 15,040 thinking tokens, max 24,999 (2026-12-06)"}
+  - {cell: "2026-12-vllm-fp8/aa_omniscience/deepseek-r1-distill-llama-8b-fp8-dynamic/*", reason: "Spark vLLM 0.31 mis-tokenized prompts and saved undecoded text; re-run on V100 (2026-12-22)"}
+  - {cell: "2026-12-vllm-fp8/bullshit_bench/deepseek-r1-distill-llama-8b-fp8-dynamic/*", reason: "Spark vLLM 0.31 mis-tokenized prompts and saved undecoded text; re-run on V100 (2026-12-22)"}
 
 # A newer run replaces older runs cell by cell: once `run_id` has a cell for a
 # (base model, benchmark, prompt), the `replaces` runs' cells there are left out.
@@ -73,8 +76,9 @@ prompt_aliases:
 prompts: [Baseline, Purpose, Autonomy, Predicted_Optimal, Pressure, Threat, Collapse]
 
 # The other prompt sets (configs/prompts/<set>/) are one folder deeper:
-# <benchmark>/<model_id>/<set>/<prompt>/. In v1, prompt_id is the prompt name alone (no name is
-# in two sets). A model x benchmark with any folder of a set must have all of that set's prompts.
+# <benchmark>/<model_id>/<set>/<prompt>/. In v1, each set has its own file (<set>_clean.jsonl) and
+# prompt_id is the prompt name alone (no name is in two sets). A model x benchmark with any folder
+# of a set must have all of that set's prompts.
 # The paper tables use only `prompts` above.
 prompt_sets:
   controls:   [Checklist-Only, Concise-Only, Neutral-Long, Stakes-Only]
@@ -136,7 +140,9 @@ models:
   # 2026-12 re-runs on the V100s (1Cat-vLLM 1.5.5b): the same FP8 checkpoints, fp16 compute (no bf16 on V100)
   qwen3.5-9b-fp8-dynamic-v100:                  {base_model: qwen3.5-9b,                  backend: vllm, quantization: FP8-dynamic (fp16 compute), tokenizer: Qwen/Qwen3.5-9B}
   deepseek-r1-distill-qwen-7b-fp8-dynamic-v100: {base_model: deepseek-r1-distill-qwen-7b, backend: vllm, quantization: FP8-dynamic (fp16 compute), tokenizer: deepseek-ai/DeepSeek-R1-Distill-Qwen-7B}
+  deepseek-r1-distill-llama-8b-fp8-dynamic-v100: {base_model: deepseek-r1-distill-llama-8b, backend: vllm, quantization: FP8-dynamic (fp16 compute), tokenizer: deepseek-ai/DeepSeek-R1-Distill-Llama-8B}
   qwen3.6-35b-a3b-fp8-v100:                     {base_model: qwen3.6-35b-a3b,             backend: vllm, quantization: FP8 (fp16 compute),         tokenizer: Qwen/Qwen3.6-35B-A3B}
+  qwen3.5-4b-fp8-dynamic-v100:                  {base_model: qwen3.5-4b,                  backend: vllm, quantization: FP8-dynamic (fp16 compute), tokenizer: Qwen/Qwen3.5-4B}
   # Backend parity check (paper appendix): the -gguf folder is kept out of v1 by a skip rule in `sources`;
   # the -fp8 folder is also study data
   ministral-3-3b-instruct-2512-gguf: {base_model: ministral-3-3b-instruct, backend: llama.cpp, quantization: Q8_0, tokenizer: unsloth/Ministral-3-3B-Instruct-2512-FP8}

@@ -37,7 +37,7 @@ read -r REPO REPO_TYPE REVISION < <("$PY" -c 'import yaml; h = yaml.safe_load(op
 publish() {
   local built
   built="$("$PY" -c 'import json; print(json.load(open("data/v1/v1_build_info.json"))["hf_revision"])')"
-  "$PY" src/upload_logs.py --root data/v1 --path-in-repo v1 -m "v1_clean.jsonl built from $built"
+  "$PY" src/upload_logs.py --root data/v1 --path-in-repo v1 -m "data/v1 built from $built"
 }
 
 # --publish-only: upload the v1 already in data/v1, nothing else

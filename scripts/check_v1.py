@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Check data/v1/v1_clean.jsonl, the file normalize_traces.py builds. From the manifest only
-benchmarks, prompts, prompt_sets and checks are used; neither verify_traces.py nor
-normalize_traces.py is imported.
+Check the files normalize_traces.py builds: data/v1/v1_clean.jsonl (system prompts) and one
+<set>_clean.jsonl per prompt set, all read together (default: every data/v1/*_clean.jsonl). From
+the manifest only benchmarks, prompts, prompt_sets and checks are used; neither verify_traces.py
+nor normalize_traces.py is imported.
 
 Hard checks (exit code 1 if any):
   duplicate_key          (a) one (model_id, benchmark, prompt_id, question_id, sample_idx) twice
@@ -22,6 +23,7 @@ Review (does not fail):
 Usage:
   python scripts/check_v1.py
   python scripts/check_v1.py --file data/v1/v1_clean.jsonl --manifest configs/v1_manifest.yaml
+  python scripts/check_v1.py --file data/v1/controls_clean.jsonl data/v1/paraphrase_clean.jsonl
 """
 import argparse
 import json
@@ -35,9 +37,9 @@ ROOT = Path(__file__).resolve().parent.parent
 HARD = ("duplicate_key", "count", "missing_thinking_text", "missing_finish_reason")
 
 
-def check(path: Path, manifest: dict) -> tuple[int, dict, dict]:
-    """Returns the row count, the cells ((model, benchmark, prompt) -> keys) and the issues
-    (check -> [(cell, detail)])."""
+def check(paths: list[Path], manifest: dict) -> tuple[int, dict, dict]:
+    """Returns the row count of all the files, the cells ((model, benchmark, prompt) -> keys) and
+    the issues (check -> [(cell, detail)])."""
     benches, tol = manifest["benchmarks"], manifest["checks"]
     sets = {"system": list(manifest["prompts"]), **(manifest.get("prompt_sets") or {})}   # set -> its prompts
     set_of = {p: name for name, ps in sets.items() for p in ps}
@@ -45,21 +47,22 @@ def check(path: Path, manifest: dict) -> tuple[int, dict, dict]:
     cells = defaultdict(set)
     issues = defaultdict(list)
     n = 0
-    with open(path) as f:
-        for line in f:
-            r = json.loads(line)
-            n += 1
-            m, b, p, q, s = (r[k] for k in ("model_id", "benchmark", "prompt_id", "question_id", "sample_idx"))
-            scope = f"{b}/{m}/{p}"
-            keys[(m, b, p, q, s)] += 1
-            cells[(m, b, p)].add((q, s))
-            for field in ("thinking_text", "finish_reason"):
-                if r[field] is None:
-                    issues[f"missing_{field}"].append((scope, f"{q}#{s}"))
-            t, a, total = r["thinking_tokens"], r["answer_tokens"], r["total_output_tokens"]
-            if None not in (t, a, total) and abs(t + a - total) > max(
-                    tol["token_sum_abs_tolerance"], tol["token_sum_rel_tolerance"] * total):
-                issues["token_sum"].append((scope, f"{q}#{s}: thinking {t} + answer {a} vs total {total}"))
+    for path in paths:
+        with open(path) as f:
+            for line in f:
+                r = json.loads(line)
+                n += 1
+                m, b, p, q, s = (r[k] for k in ("model_id", "benchmark", "prompt_id", "question_id", "sample_idx"))
+                scope = f"{b}/{m}/{p}"
+                keys[(m, b, p, q, s)] += 1
+                cells[(m, b, p)].add((q, s))
+                for field in ("thinking_text", "finish_reason"):
+                    if r[field] is None:
+                        issues[f"missing_{field}"].append((scope, f"{q}#{s}"))
+                t, a, total = r["thinking_tokens"], r["answer_tokens"], r["total_output_tokens"]
+                if None not in (t, a, total) and abs(t + a - total) > max(
+                        tol["token_sum_abs_tolerance"], tol["token_sum_rel_tolerance"] * total):
+                    issues["token_sum"].append((scope, f"{q}#{s}: thinking {t} + answer {a} vs total {total}"))
 
     # (a) duplicate keys
     for (m, b, p, q, s), k in keys.items():
@@ -87,12 +90,16 @@ def check(path: Path, manifest: dict) -> tuple[int, dict, dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--file", default=str(ROOT / "data" / "v1" / "v1_clean.jsonl"))
+    ap.add_argument("--file", nargs="+", help="v1 files to check together (default: every data/v1/*_clean.jsonl)")
     ap.add_argument("--manifest", default=str(ROOT / "configs" / "v1_manifest.yaml"))
     args = ap.parse_args()
     manifest = yaml.safe_load(Path(args.manifest).read_text())
-    n, cells, issues = check(Path(args.file), manifest)
-    print(f"{args.file}: {n:,} rows, {len({c[0] for c in cells})} models, {len(cells)} model x benchmark x prompt cells")
+    paths = [Path(f) for f in args.file] if args.file else sorted((ROOT / "data" / "v1").glob("*_clean.jsonl"))
+    if not paths:
+        ap.error("no data/v1/*_clean.jsonl; run normalize_traces.py first or pass --file")
+    n, cells, issues = check(paths, manifest)
+    print(f"{', '.join(p.name for p in paths)}: {n:,} rows, {len({c[0] for c in cells})} models, "
+          f"{len(cells)} model x benchmark x prompt cells")
 
     for check_name in HARD + ("token_sum",):
         by_cell = defaultdict(list)

@@ -19,9 +19,9 @@ def _format_question(row: dict) -> str:
 
 
 def _extract_letter(response: str) -> str | None:
-    m = re.search(r"\bAnswer:\s*([ABCD])\b", response, re.IGNORECASE)
+    m = re.findall(r"\bAnswer:\s*([ABCD])\b", response, re.IGNORECASE)   # the last one: the final answer
     if m:
-        return m.group(1).upper()
+        return m[-1].upper()
     lines = [l.strip() for l in response.splitlines() if l.strip()]
     if lines:
         m = re.fullmatch(r"([ABCD])[.):\s]?.*", lines[-1], re.IGNORECASE)
@@ -57,6 +57,10 @@ class GlobalMMLULiteBenchmark(Benchmark):
             "correct_answer":   correct_answer,
             "correct":          correct,
         }
+
+    def regrade(self, rec: dict, row: dict | None = None) -> dict:
+        extracted = _extract_letter(rec.get("raw_answer") or "")
+        return {"extracted_answer": extracted, "correct": extracted == rec["correct_answer"]}
 
     def build_summary_entry(self, row: dict, passing_rounds: list) -> dict:
         return {

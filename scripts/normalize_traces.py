@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
-Build data/v1/v1_clean.jsonl from one revision of the HF logs dataset: one row per
-model x benchmark x prompt x question x sample, with exactly the fields in SPEC_FIELDS.
+Build data/v1/ from one revision of the HF logs dataset: one row per model x benchmark x
+prompt x question x sample, with exactly the fields in SPEC_FIELDS. The system prompts go to
+v1_clean.jsonl, each set in the manifest's prompt_sets to <set>_clean.jsonl (e.g.
+controls_clean.jsonl, paraphrase_clean.jsonl); every file is written on every build (empty for a
+set with no logs yet), so all of data/v1/ comes from one revision.
 Check the raw logs with verify_traces.py first; this script is run by hand afterwards.
 
 configs/v1_manifest.yaml gives the HF revision ("main" = the latest; a sha pins it; --revision
@@ -18,7 +21,7 @@ for a set in the manifest's prompt_sets; prompt_id is the prompt name either way
   else "stop".
 
 Usage:
-  python scripts/normalize_traces.py          # manifest hf.revision -> data/v1/v1_clean.jsonl
+  python scripts/normalize_traces.py          # manifest hf.revision -> data/v1/*_clean.jsonl
   python scripts/normalize_traces.py --revision <sha>
   python scripts/normalize_traces.py --snapshot-dir /path/to/local/copy
 """
@@ -45,6 +48,12 @@ SPEC_FIELDS = (
 
 ROUND_RE = re.compile(r"round-(\d+)_results\.json$")
 QKEY_RE = re.compile(r"question_(\d+)$")
+SYSTEM = "system"                          # the prompt set in the manifest's `prompts` (no set folder)
+
+
+def out_file(prompt_set: str) -> str:
+    """The v1 file of a prompt set: v1_clean.jsonl for the system prompts, else <set>_clean.jsonl."""
+    return "v1_clean.jsonl" if prompt_set == SYSTEM else f"{prompt_set}_clean.jsonl"
 
 
 def load_manifest(path) -> dict:
@@ -85,22 +94,24 @@ def find_cells(root: Path, manifest: dict) -> list[dict]:
         if src.get("skip"):
             continue
         if len(parts) == 4 and parts[2] in sets:
-            benchmark, model_id, _, prompt_dir = parts
+            benchmark, model_id, prompt_set, prompt_dir = parts
         elif len(parts) == 3:
             benchmark, model_id, prompt_dir = parts
+            prompt_set = SYSTEM
         else:
             continue
         prompt_id = aliases.get(prompt_dir, prompt_dir)
         cells.append({
             "cell_id": f"{src['run_id']}/{benchmark}/{model_id}/{prompt_id}",
             "run_id": src["run_id"], "benchmark": benchmark, "model_id": model_id, "prompt_id": prompt_id,
+            "set": prompt_set,
             "files": sorted(files, key=lambda p: int(ROUND_RE.search(p.name).group(1))),
         })
     return cells
 
 
 def left_out(cells: list[dict], manifest: dict) -> dict[str, str]:
-    """cell_id -> reason, for cells not written to v1_clean.jsonl.
+    """cell_id -> reason, for cells not written to data/v1/.
 
     exclude_cells: `cell` is a glob over cell ids.
     supersede: once `run_id` has a cell in a (base model, benchmark, prompt) slot, the
@@ -199,16 +210,18 @@ def to_row(cell: dict, model: dict, judged: bool, cfg: dict, sample_idx: int, qk
 
 
 def build(manifest: dict, root: Path, out_dir: Path, counter, revision: str | None = None) -> dict:
-    """Write v1_clean.jsonl and v1_build_info.json."""
+    """Write v1_clean.jsonl, one <set>_clean.jsonl per prompt set, and v1_build_info.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cells = find_cells(root, manifest)
     dropped = left_out(cells, manifest)
     cells = [c for c in cells if c["cell_id"] not in dropped]
     print(f"snapshot {root}: {len(cells)} cells ({len(dropped)} left out)")
 
-    tmp = out_dir / "v1_clean.jsonl.tmp"
+    names = [out_file(s) for s in [SYSTEM, *(manifest.get("prompt_sets") or {})]]
+    files = {name: open(out_dir / f"{name}.tmp", "w") for name in names}
+    counts = dict.fromkeys(names, 0)
     n_rows, t0 = 0, time.time()
-    with open(tmp, "w") as f:
+    try:
         for i, cell in enumerate(cells, 1):
             model = manifest["models"].get(cell["model_id"], {})
             judged = manifest["benchmarks"].get(cell["benchmark"], {}).get("judged", False)
@@ -219,19 +232,28 @@ def build(manifest: dict, root: Path, out_dir: Path, counter, revision: str | No
                 for qkey, rec in data.get("results", {}).items():
                     rows.append(to_row(cell, model, judged, data.get("config", {}), sample_idx, qkey, rec))
             rows.sort(key=lambda r: (r["sample_idx"], int(r["question_id"].rsplit("_", 1)[1])))
+            name = out_file(cell["set"])
             for r, n in zip(rows, counter.count(model.get("tokenizer"), [r["answer_text"] for r in rows])):
                 r["answer_tokens"] = n
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                files[name].write(json.dumps(r, ensure_ascii=False) + "\n")
+            counts[name] += len(rows)
             n_rows += len(rows)
             if i % 50 == 0 or i == len(cells):
                 print(f"  [{i}/{len(cells)}] {n_rows} rows, {time.time() - t0:.0f}s")
-    tmp.replace(out_dir / "v1_clean.jsonl")
+    finally:
+        for f in files.values():
+            f.close()
+    for name in names:
+        (out_dir / f"{name}.tmp").replace(out_dir / name)
 
     info = {"hf_repo": manifest["hf"]["repo"], "hf_revision": revision or manifest["hf"]["revision"],
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "n_cells": len(cells), "n_rows": n_rows,
+            "files": counts,
             "left_out": [{"cell_id": k, "reason": v} for k, v in sorted(dropped.items())]}
     (out_dir / "v1_build_info.json").write_text(json.dumps(info, indent=2))
-    print(f"wrote {out_dir / 'v1_clean.jsonl'} ({n_rows} rows) in {time.time() - t0:.0f}s")
+    for name, n in counts.items():
+        print(f"wrote {out_dir / name} ({n} rows)")
+    print(f"{n_rows} rows in {time.time() - t0:.0f}s")
     return info
 
 

@@ -23,12 +23,13 @@ def load_lcb(version_tag: str, difficulty: str | None = None) -> list:
 
 
 def extract_code(response: str) -> str | None:
-    match = re.search(r"```python\s*(.*?)```", response, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    match = re.search(r"```\s*(.*?)```", response, re.DOTALL)
-    if match:
-        return match.group(1).strip()
+    """The last ```python block (the final solution, as in official LiveCodeBench; an earlier one
+    can be a draft from reasoning the model continued after a budget-forced close), else the
+    last ``` block, else raw code."""
+    blocks = re.findall(r"```python\s*(.*?)```", response, re.DOTALL) \
+        or re.findall(r"```\s*(.*?)```", response, re.DOTALL)
+    if blocks:
+        return blocks[-1].strip()
     # Fallback: strip FIM tokens, treat raw Python code directly (base models)
     cleaned = re.split(r"<\|fim_\w+\|>", response)[0].strip()
     if re.match(r"^(import |from |def |class |#)", cleaned):
@@ -92,32 +93,34 @@ class LCBBenchmark(Benchmark):
     def get_label(self, row: dict) -> str:
         return f"{row['question_title']} ({row['platform']} / {row['difficulty']})"
 
-    def build_result(self, row: dict, thinking: str, answer: str, metrics: dict, elapsed: float) -> dict:
-        timeout = self._timeout
-        test_cases = json.loads(row["public_test_cases"])
-        code = extract_code(answer)
+    def _grade(self, row: dict, code: str | None) -> dict:
+        """Run the extracted code against the row's public tests."""
         if code:
-            test_results = run_against_tests(code, test_cases, timeout)
-            num_passed = sum(r["passed"] for r in test_results)
-            num_tests = len(test_results)
-            passed_all = num_passed == num_tests
+            test_results = run_against_tests(code, json.loads(row["public_test_cases"]), self._timeout)
+            passed_all = sum(r["passed"] for r in test_results) == len(test_results)
         else:
-            test_results = []
-            num_passed = 0
-            num_tests = len(test_cases)
-            passed_all = False
+            test_results, passed_all = [], False
+        return {"extracted_code": code, "test_results": test_results,
+                "passed_all_tests": passed_all, "correct": passed_all}
 
+    def build_result(self, row: dict, thinking: str, answer: str, metrics: dict, elapsed: float) -> dict:
         return {
             "question_title":   row["question_title"],
             "platform":         row["platform"],
             "difficulty":       row["difficulty"],
             "thinking":         thinking,
             "raw_answer":       answer,
-            "extracted_code":   code,
-            "test_results":     test_results,
-            "passed_all_tests": passed_all,
-            "correct":          passed_all,
+            **self._grade(row, extract_code(answer)),
         }
+
+    needs_problems = True
+
+    def regrade(self, rec: dict, row: dict | None = None) -> dict:
+        """Re-runs the tests only when the extracted code changed."""
+        code = extract_code(rec.get("raw_answer") or "")
+        if code == rec.get("extracted_code"):
+            return {}
+        return self._grade(row, code)
 
     def build_summary_entry(self, row: dict, passing_rounds: list) -> dict:
         return {

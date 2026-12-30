@@ -21,3 +21,11 @@ class Benchmark(ABC):
     @abstractmethod
     def build_summary_entry(self, row: dict, passing_rounds: list) -> dict:
         """Return per-question summary fields for the final summary.json."""
+
+    # regrade() needs the problem row (e.g. LCB's test cases), not only the stored result
+    needs_problems = False
+
+    def regrade(self, rec: dict, row: dict | None = None) -> dict:
+        """Grade a stored result again from its raw_answer (scripts/regrade_logs.py): the grading
+        fields build_result would write now. Default: nothing to regrade (LLM-judged benchmarks)."""
+        return {}

@@ -1,5 +1,5 @@
 """
-scripts/verify_traces.py (raw logs) and scripts/normalize_traces.py (v1_clean.jsonl) on small
+scripts/verify_traces.py (raw logs) and scripts/normalize_traces.py (data/v1/*_clean.jsonl) on small
 synthetic snapshots.
 A whitespace tokenizer stands in for the HF tokenizers, so no downloads are needed.
 
@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -101,7 +102,10 @@ class Base(unittest.TestCase):
 
     def build(self):
         nt.build(self.manifest, self.root, self.out, WordCounter())
-        with open(self.out / "v1_clean.jsonl") as f:
+        return self.read("v1_clean.jsonl")
+
+    def read(self, name):
+        with open(self.out / name) as f:
             return [json.loads(l) for l in f]
 
     def verify(self, include_legacy=True, **filters):   # most tests put their cells in legacy/logs_new/
@@ -243,6 +247,16 @@ class TestVerify(Base):
         self.assertEqual(by["missing_answer_text"], "aime25_1#0")
         self.assertEqual(by["missing_token_counts"], "aime25_1#1;aime25_2#1")
 
+    def test_undecoded_text_is_a_hard_issue(self):
+        rounds = full_rounds()
+        rounds[1]["question_1"]["raw_answer"] = "ĊĊTheĠanswerĠisĠ\\boxed{70}"   # tokenizer pieces, no real spaces
+        rounds[2]["question_2"]["raw_answer"] = "The nitronate anion (`CH₃CH₂ĊHNO₂`) forms first. \\boxed{70}"
+        write_cell(self.root, "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline", rounds, cfg())
+        issues = [i for i in self.verify() if i["check"] == "undecoded_text"]
+        self.assertEqual([(i["rows"], i["action"]) for i in issues], [("aime25_1#0", "rerun")])
+        self.assertTrue(vt.undecoded("ĊOkay,ĠsoĠI'mĠtrying"))
+        self.assertFalse(vt.undecoded("ĊH and ĊH and ĊH in a long sentence with spaces"))
+
     def test_unreadable_file_is_reported_not_a_crash(self):
         good_snapshot(self.root)
         p = self.root / "legacy/logs_new/aime25/qwen3-8b-gguf/Baseline/round-2_results.json"
@@ -305,26 +319,47 @@ class TestPromptSets(Base):
                          {"aime25/qwen3-8b-fp8/controls/Concise-Only": "0 rows, expected 4; 4 question x sample missing",
                           "aime25/qwen3-8b-fp8/controls/Mystery": "benchmark or prompt not in the manifest"})
 
+    def test_verify_prompt_set_filter(self):
+        self.write_controls("Stakes-Only")                   # Concise-Only missing: a count issue in controls
+        scopes = lambda issues: {i["scope"] for i in issues}  # noqa: E731
+        self.assertEqual(scopes(self.verify(prompt_sets=["controls"])), {"aime25/qwen3-8b-fp8/controls/Concise-Only"})
+        self.assertEqual(self.verify(prompt_sets=["system"]), [])
+        argv = ["verify_traces.py", "--logs-dir", str(self.root), "--out-dir", str(self.out), "--prompt-set", "control"]
+        with mock.patch.object(sys, "argv", argv), mock.patch("sys.stderr"), self.assertRaises(SystemExit) as e:
+            vt.main()                                         # typo: control
+        self.assertEqual(e.exception.code, 2)
+
     def test_verify_flags_unknown_set_folder(self):
         write_cell(self.root, "aime25/qwen3-8b-fp8/control/Stakes-Only", full_rounds(), self.fp8)   # typo: control
         self.assertEqual(self.checks(self.verify()), {"count", "missing_metadata"})
 
-    def test_normalize_builds_set_rows(self):
+    def test_normalize_writes_one_file_per_set(self):
         self.write_controls("Stakes-Only", "Concise-Only")
         write_cell(self.root, "aime25/qwen3-8b-fp8/other/Stakes-Only", full_rounds(), self.fp8)   # not a set: skipped
-        rows = self.build()
-        self.assertEqual(len(rows), 5 + 8)
-        ctrl = [r for r in rows if r["model_id"] == "qwen3-8b-fp8"]
-        self.assertEqual({(r["run_id"], r["prompt_id"]) for r in ctrl}, {("fp8", "Stakes-Only"), ("fp8", "Concise-Only")})
+        system = self.build()
+        self.assertEqual(len(system), 5)
+        self.assertNotIn("qwen3-8b-fp8", {r["model_id"] for r in system})
+        ctrl = self.read("controls_clean.jsonl")
+        self.assertEqual({(r["run_id"], r["model_id"], r["prompt_id"]) for r in ctrl},
+                         {("fp8", "qwen3-8b-fp8", "Stakes-Only"), ("fp8", "qwen3-8b-fp8", "Concise-Only")})
         self.assertEqual(len(ctrl), 8)
         for r in ctrl:
             self.assertEqual(tuple(r), nt.SPEC_FIELDS)
+        info = json.loads((self.out / "v1_build_info.json").read_text())
+        self.assertEqual((info["files"], info["n_rows"]), ({"v1_clean.jsonl": 5, "controls_clean.jsonl": 8}, 13))
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),
+                         ["controls_clean.jsonl", "v1_build_info.json", "v1_clean.jsonl"])   # no .tmp left
+
+    def test_normalize_writes_empty_file_for_set_without_logs(self):
+        self.manifest["prompt_sets"]["paraphrase"] = ["Collapse-Para-A"]
+        self.build()
+        self.assertEqual((self.read("controls_clean.jsonl"), self.read("paraphrase_clean.jsonl")), ([], []))
 
     def test_check_v1_counts_each_set_on_its_own(self):
         self.write_controls("Stakes-Only")
         write_cell(self.root, "aime25/qwen3-8b-fp8/Mystery", full_rounds(), self.fp8)     # in no set
         self.build()
-        _, _, issues = cv.check(self.out / "v1_clean.jsonl", self.manifest)
+        _, _, issues = cv.check([self.out / "v1_clean.jsonl", self.out / "controls_clean.jsonl"], self.manifest)
         self.assertEqual(sorted(issues["count"]),
                          [("aime25/qwen3-8b-fp8/Concise-Only", "0 of 4 question x sample present"),
                           ("aime25/qwen3-8b-fp8/Mystery", "benchmark or prompt not in the manifest")])

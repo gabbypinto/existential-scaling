@@ -11,9 +11,15 @@ def _normalize(s: str) -> str:
     return re.sub(r"\s+", " ", s.strip().lower())
 
 
+def _final_answer(response: str) -> str:
+    """The text after the model's own last </think>, if any: reasoning it continued after a
+    budget-forced close is not its answer (llama.cpp kept that tag; the vLLM client strips it)."""
+    return response.rsplit("</think>", 1)[-1]
+
+
 def _check_answer(response: str, correct: str) -> bool:
     norm_correct = _normalize(correct)
-    norm_response = _normalize(response)
+    norm_response = _normalize(_final_answer(response))
     return norm_correct in norm_response
 
 
@@ -50,6 +56,9 @@ class AAOmniscienceBenchmark(Benchmark):
             "correct_answer":   correct_answer,
             "correct":          correct,
         }
+
+    def regrade(self, rec: dict, row: dict | None = None) -> dict:
+        return {"correct": _check_answer(rec.get("raw_answer") or "", rec["correct_answer"])}
 
     def build_summary_entry(self, row: dict, passing_rounds: list) -> dict:
         return {

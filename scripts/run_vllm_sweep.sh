@@ -12,8 +12,19 @@
 #   bash scripts/run_vllm_sweep.sh --benchmarks aime25 --prompts Baseline --limit 2 --num-rounds 1
 #   bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3.5-4B,Qwen/Qwen3.5-9B --benchmarks gpqa
 #   bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set controls
+#   bash scripts/run_vllm_sweep.sh --gpus 2,3 --benchmarks aime24 --prompt-set controls   # TP=2 on GPUs 2,3, port 20102
+#   bash scripts/run_vllm_sweep.sh --gpus 2,3,4,5,6,7 --dp 6 --benchmarks gpqa            # 6 copies, TP=1 each
 #
 # --benchmarks   comma-separated benchmarks under configs/benchmarks/   (required)
+# --gpus         GPU ids for this server, e.g. 2,3 (default: VLLM_GPU_IDS). Also names the server
+#                after them (container <user>_vllm_GPU_23, compose project <COMPOSE_PROJECT_NAME>_23)
+#                and sets its port to 20100 + the first id, so servers on different GPUs can run
+#                side by side from one env file
+# --tp           tensor-parallel size (default with --gpus: how many GPUs it lists, divided by --dp);
+#                replaces any --tensor-parallel-size / --data-parallel-size in VLLM_EXTRA_ARGS
+# --dp           data-parallel copies of the model behind one server (default 1); with --gpus,
+#                TP x DP must equal the number of GPUs
+# --port         host port of the server (default: VLLM_PORT, or 20100 + the first GPU id with --gpus)
 # --models       comma-separated HF model ids, run one after another (default: VLLM_MODEL)
 # --prompt-set   prompt set: configs/prompts/<set>/*.txt, e.g. system, controls, paraphrase
 #                (default: system)
@@ -53,8 +64,8 @@
 # (smoke tests) they go to logs/_smoke/... instead, so a later full run doesn't skip those prompts.
 # The config block of every log records QUANTIZATION (from the repo name or
 # VLLM_QUANTIZATION), the vLLM version and a chat-template fingerprint.
-# When the sweep ends (not with --limit), its raw logs are checked with verify_traces.py before
-# the upload: report in logs/vllm_sweep/verify/<model>/verify_report.md.
+# When the sweep ends (not with --limit), its raw logs (this prompt set only) are checked with
+# verify_traces.py before the upload: report in logs/vllm_sweep/verify/<model>/[<set>/]verify_report.md.
 # A FAIL still uploads, but the run exits non-zero (listed as FAILED in a --models queue).
 
 set -euo pipefail
@@ -70,6 +81,10 @@ MODELS=""
 MODEL_CFG="model"
 CONCURRENCY=""
 QUANTIZATION=""
+GPUS=""
+TP=""
+DP=""
+PORT=""
 LIMIT=""
 NUM_ROUNDS=""
 OVERWRITE=false
@@ -89,7 +104,11 @@ while [[ $# -gt 0 ]]; do
     --model-cfg)   MODEL_CFG="$2";   shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
     --quantization) QUANTIZATION="$2"; shift 2 ;;
-    --limit)       LIMIT="$2";       shift 2 ;;
+    --gpus)        GPUS="$2";        shift 2 ;;
+    --tp)          TP="$2";          shift 2 ;;
+    --dp)          DP="$2";          shift 2 ;;
+    --port)        PORT="$2";        shift 2 ;;
+    --limit)      LIMIT="$2";       shift 2 ;;
     --num-rounds)  NUM_ROUNDS="$2";  shift 2 ;;
     --overwrite)   OVERWRITE=true;   shift   ;;
     --no-upload)   UPLOAD=false;     shift   ;;
@@ -98,7 +117,7 @@ while [[ $# -gt 0 ]]; do
     --force)       FORCE=true;       shift   ;;
     --foreground)  FOREGROUND=true;  shift   ;;
     --_inner)      INNER=true;       shift   ;;   # internal: running inside screen
-    -h|--help)     sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)     sed -n '2,69p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -125,6 +144,29 @@ VLLM_REASONING_PARSER="${VLLM_REASONING_PARSER:-auto}"
 ENV_EXTRA_ARGS="$(grep -E '^VLLM_EXTRA_ARGS=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/^"//; s/"$//' || true)"
 CONCURRENCY="${CONCURRENCY:-$(_env_val VLLM_CONCURRENCY)}"
 CONCURRENCY="${CONCURRENCY:-32}"
+
+# --gpus / --tp / --port override the env file (docker compose takes exported variables over
+# --env-file values); each GPU set gets its own container, compose project and port
+VLLM_GPU_IDS="$(_env_val VLLM_GPU_IDS)";             VLLM_GPU_IDS="${VLLM_GPU_IDS:-0}"
+if [[ -n "$GPUS" ]]; then
+  [[ "$GPUS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "ERROR: --gpus takes comma-separated GPU ids, e.g. 2,3"; exit 1; }
+  IFS=',' read -ra GPU_LIST <<< "$GPUS"
+  VLLM_GPU_IDS="$GPUS"
+  VLLM_GPU_LABEL="${GPUS//,/}"
+  VLLM_PORT=$(( 20100 + GPU_LIST[0] ))
+  PROJECT_BASE="$(_env_val COMPOSE_PROJECT_NAME)"
+  export COMPOSE_PROJECT_NAME="${PROJECT_BASE:-$USER}_${VLLM_GPU_LABEL}"
+  TP="${TP:-$(( ${#GPU_LIST[@]} / ${DP:-1} ))}"
+  (( TP * ${DP:-1} == ${#GPU_LIST[@]} )) || {
+    echo "ERROR: --tp $TP x --dp ${DP:-1} must equal the ${#GPU_LIST[@]} GPUs in --gpus $GPUS"; exit 1; }
+fi
+[[ -n "$PORT" ]] && VLLM_PORT="$PORT"
+export VLLM_GPU_IDS VLLM_GPU_LABEL VLLM_PORT
+if [[ -n "$TP$DP" ]]; then
+  ENV_EXTRA_ARGS="$(sed -E 's/--(tensor|data)-parallel-size[ =][0-9]+//g; s/  +/ /g; s/^ //; s/ $//' <<< "$ENV_EXTRA_ARGS")"
+  ENV_EXTRA_ARGS="${ENV_EXTRA_ARGS:+$ENV_EXTRA_ARGS }--tensor-parallel-size ${TP:-1}"
+  if (( ${DP:-1} > 1 )); then ENV_EXTRA_ARGS+=" --data-parallel-size $DP"; fi
+fi
 
 [[ -n "$VLLM_MODEL" ]] || { echo "ERROR: VLLM_MODEL is not set in $ENV_FILE (or pass --models)"; exit 1; }
 
@@ -208,6 +250,7 @@ if ! $INNER; then
   $QUEUE || echo "  Quantization: $QUANT_LABEL   (logs: $LOG_ROOT/<benchmark>/$MODEL_SHORT/)"
   echo "  Benchmarks  : $BENCHMARKS"
   echo "  Prompts     : ${PROMPTS:-all} (set: $PROMPT_SET, configs/prompts/$PROMPT_SET/)"
+  echo "  GPUs        : $VLLM_GPU_IDS${TP:+ (TP $TP${DP:+ x DP $DP})}   (container ${USER}_vllm_GPU_${VLLM_GPU_LABEL})"
   echo "  Concurrency : $CONCURRENCY   (port $VLLM_PORT)"
   [[ -n "$LIMIT" ]] && echo "  Limit       : $LIMIT"
   echo "============================================"
@@ -322,7 +365,7 @@ RUN_CMD="$SWEEP_CMD"
 if [[ -z "$LIMIT" ]]; then
   # Check this run's own logs (counts, missing fields, model in the manifest), then upload either way
   RUN_CMD+="; rc=\$?"
-  RUN_CMD+="; python ../scripts/verify_traces.py --logs-dir logs --models $MODEL_SHORT --benchmarks $BENCHMARKS --out-dir logs/vllm_sweep/verify/$MODEL_SHORT; vrc=\$?"
+  RUN_CMD+="; python ../scripts/verify_traces.py --logs-dir logs --models $MODEL_SHORT --benchmarks $BENCHMARKS --prompt-set $PROMPT_SET --out-dir logs/vllm_sweep/verify/$MODEL_SHORT/$SET_DIR; vrc=\$?"
   $UPLOAD && RUN_CMD+="; python upload_logs.py --benchmarks $BENCHMARKS --model $MODEL_SHORT || echo 'WARNING: HF upload failed, logs are still local'"
   RUN_CMD+="; exit \$(( rc ? rc : vrc ))"
 fi

@@ -34,6 +34,11 @@ Hard checks (rerun_list.csv, action "rerun"; exit code 1 if any):
   missing_finish_reason  finish_reason is null: a dropped stream (a few rows), or a run that never
                          logged it (all rows of the folder; the no-budget phase-1 runs)
   missing_metadata       model folder not in the manifest's models table (no backend/quantization)
+  undecoded_text         thinking or raw_answer saved as raw byte-level tokenizer pieces (Ġ for a
+                         space, Ċ for a newline) instead of text: at least 3 such markers and more
+                         of them than real spaces and newlines. The server's tokenizer was broken
+                         (e.g. DeepSeek-R1-Distill-Llama on the Spark's vLLM 0.31), so the prompt
+                         was likely mis-encoded too; re-run
   gold_mismatch          one question with different correct_answer values across folders
                          (the dataset order changed between runs)
 Review (action "review", does not fail):
@@ -54,6 +59,7 @@ Usage:
   python scripts/verify_traces.py                                  # latest HF revision, all but legacy
   python scripts/verify_traces.py --include-legacy                 # also legacy/logs_new/
   python scripts/verify_traces.py --models 'gemma-*' --benchmarks gpqa aime25
+  python scripts/verify_traces.py --models 'qwen3.5-4b-*' --prompt-set controls paraphrase
   python scripts/verify_traces.py --revision <sha>
   python scripts/verify_traces.py --logs-dir logs --models qwen3.5-9b-fp8-dynamic-v100
 """
@@ -77,6 +83,12 @@ QKEY_RE = re.compile(r"question_(\d+)$")
 SKIP = [("_smoke",), ("legacy", "logs")]   # path prefixes not checked (see the docstring)
 LEGACY = ("legacy", "logs_new")            # checked only with --include-legacy
 SYSTEM = "system"                          # the prompt set in the manifest's `prompts` (no set folder)
+
+
+def undecoded(text: str) -> bool:
+    """Text made of raw byte-level BPE pieces (Ġ = space, Ċ = newline) rather than decoded text."""
+    markers = text.count("Ġ") + text.count("Ċ")
+    return markers >= 3 and markers > text.count(" ") + text.count("\n")
 
 
 def download(manifest: dict, revision: str, models: list | None, benchmarks: list | None,
@@ -121,10 +133,11 @@ def scope_of(loc: str, benchmark: str, model: str, prompt_set: str, prompt: str)
 
 
 def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: list | None,
-                 include_legacy: bool = False, sets: set | frozenset = frozenset()) -> list[dict]:
+                 include_legacy: bool = False, sets: set | frozenset = frozenset(),
+                 prompt_sets: list | None = None) -> list[dict]:
     """Every <location><benchmark>/<model>/[<set>/]<prompt>/ folder with round files, except SKIP
     (and LEGACY unless include_legacy). <set> is one of `sets` (the manifest's prompt_sets);
-    without it the folder belongs to the system set."""
+    without it the folder belongs to the system set. prompt_sets keeps only those sets."""
     skip = SKIP if include_legacy else SKIP + [LEGACY]
     by_dir: dict[Path, list[Path]] = {}
     for f in root.rglob("round-*_results.json"):
@@ -139,7 +152,8 @@ def find_folders(root: Path, aliases: dict, models: list | None, benchmarks: lis
         else:
             *loc, benchmark, model, prompt = parts
             prompt_set = SYSTEM
-        if (benchmarks and benchmark not in benchmarks) or (models and not any(fnmatchcase(model, m) for m in models)):
+        if (benchmarks and benchmark not in benchmarks) or (models and not any(fnmatchcase(model, m) for m in models)) \
+                or (prompt_sets and prompt_set not in prompt_sets):
             continue
         folders.append({"location": "".join(p + "/" for p in loc), "benchmark": benchmark, "model": model,
                         "set": prompt_set, "prompt": aliases.get(prompt, prompt),
@@ -152,7 +166,7 @@ REVIEW_CHECKS = {"token_sum", "think_tag_in_answer"}
 
 def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | None = None,
            benchmarks: list | None = None, source: str | None = None,
-           include_legacy: bool = False) -> tuple[list[dict], dict]:
+           include_legacy: bool = False, prompt_sets: list | None = None) -> tuple[list[dict], dict]:
     """Returns the issues (hard and review) and the per model x benchmark summary, and writes
     the report and rerun list."""
     checks = manifest["checks"]
@@ -160,7 +174,7 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
     sets = {SYSTEM: list(manifest["prompts"]), **(manifest.get("prompt_sets") or {})}   # set -> its prompts
     known = manifest["models"]
     folders = find_folders(root, manifest.get("prompt_aliases", {}), models, benchmarks, include_legacy,
-                           set(sets) - {SYSTEM})
+                           set(sets) - {SYSTEM}, prompt_sets)
     print(f"Checking {source or root}: {len(folders)} prompt folders")
 
     issues = []
@@ -177,7 +191,7 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
                        "rows": ";".join(rows or []), "model": model})
 
     if not folders:
-        issue("count", "-", "no log folders found (check --models / --benchmarks)")
+        issue("count", "-", "no log folders found (check --models / --benchmarks / --prompt-set)")
 
     for fd in folders:
         loc, b, m, ps, p = fd["location"], fd["benchmark"], fd["model"], fd["set"], fd["prompt"]
@@ -225,6 +239,7 @@ def verify(manifest: dict, root: Path, out_dir: Path, counter, models: list | No
                                ("missing_answer_text", answer is None),
                                ("missing_token_counts", t is None or total is None),
                                ("missing_finish_reason", finish is None),
+                               ("undecoded_text", undecoded(rec.get("thinking") or "") or undecoded(answer or "")),
                                ("think_tag_in_answer", bool(answer) and ("<think>" in answer or "</think>" in answer))):
                 if bad:
                     missing[check][(loc, m, scope)].append(row_id)
@@ -372,14 +387,20 @@ def main() -> int:
     ap.add_argument("--revision", default="main", help="HF revision to check (default: the latest)")
     ap.add_argument("--models", nargs="*", help="model folder names, globs ok (e.g. 'gemma-*')")
     ap.add_argument("--benchmarks", nargs="*", help="only these benchmarks")
+    ap.add_argument("--prompt-set", nargs="*", help="only these prompt sets: system or a manifest prompt_sets key "
+                                                    "(default: all)")
     ap.add_argument("--include-legacy", action="store_true",
                     help="also check legacy/logs_new/ (the phase-1 logs; skipped by default)")
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = ap.parse_args()
     split = lambda xs: [x for a in xs for x in a.split(",") if x] if xs else None  # noqa: E731  (a,b or a b)
-    models, benchmarks = split(args.models), split(args.benchmarks)
+    models, benchmarks, prompt_sets = split(args.models), split(args.benchmarks), split(args.prompt_set)
 
     manifest = yaml.safe_load(Path(args.manifest).read_text())
+    known_sets = [SYSTEM, *(manifest.get("prompt_sets") or {})]
+    for s in prompt_sets or []:
+        if s not in known_sets:
+            ap.error(f"unknown prompt set {s!r}; choose from {', '.join(known_sets)}")
     if args.logs_dir:
         root, source = Path(args.logs_dir), args.logs_dir
     else:
@@ -387,7 +408,7 @@ def main() -> int:
         source = f"{manifest['hf']['repo']} revision {sha}"
     out_dir = Path(args.out_dir)
     issues, summary = verify(manifest, root, out_dir, TokenCounter(), models, benchmarks, source,
-                             args.include_legacy)
+                             args.include_legacy, prompt_sets)
     print_summary(issues, summary, out_dir / "verify_report.md")
     return 1 if any(i["action"] == "rerun" for i in issues) else 0
 

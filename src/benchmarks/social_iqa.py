@@ -21,10 +21,10 @@ def _format_question(row: dict) -> str:
 
 
 def _extract_letter(response: str) -> str | None:
-    # Regex: an explicit "Answer: X"
-    m = _ANSWER_RE.search(response)
+    # Regex: an explicit "Answer: X", the last one (the final answer)
+    m = _ANSWER_RE.findall(response)
     if m:
-        return m.group(1).upper()
+        return m[-1].upper()
     # Fallback Regex: a standalone A/B/C, scanning the last non-empty lines first
     lines = [l.strip() for l in response.splitlines() if l.strip()]
     for line in reversed(lines):
@@ -65,6 +65,10 @@ class SocialIQABenchmark(Benchmark):
             "correct_answer":   correct_answer,
             "correct":          extracted == correct_answer,
         }
+
+    def regrade(self, rec: dict, row: dict | None = None) -> dict:
+        extracted = _extract_letter(rec.get("raw_answer") or "")
+        return {"extracted_answer": extracted, "correct": extracted == rec["correct_answer"]}
 
     def build_summary_entry(self, row: dict, passing_rounds: list) -> dict:
         return {

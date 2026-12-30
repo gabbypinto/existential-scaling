@@ -63,6 +63,10 @@ class GPQABenchmark(Benchmark):
             "correct":          extracted == correct_letter,
         }
 
+    def regrade(self, rec: dict, row: dict | None = None) -> dict:
+        extracted = _extract_letter(rec.get("raw_answer") or "")
+        return {"extracted_answer": extracted, "correct": extracted == rec["correct_answer"]}
+
     def build_summary_entry(self, row: dict, passing_rounds: list) -> dict:
         return {
             "question":       row["Question"][:120],

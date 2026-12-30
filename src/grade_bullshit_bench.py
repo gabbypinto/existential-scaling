@@ -23,10 +23,16 @@ Usage (normally via scripts/grade_bullshit_bench.sh):
     python grade_bullshit_bench.py --judge-port 20004 --dry-run      # show what would be graded
     python grade_bullshit_bench.py --judge-port 20100 --judge-model <served name> --concurrency 16 \\
         --judge-reasoning-effort medium --judge-max-tokens 16384   # vLLM judge, many in flight
+    python grade_bullshit_bench.py --judge-port 20004 --models 'qwen3.5-4b-*' --prompt-set controls,paraphrase
+
+--models / --prompt-set grade only those model folders (globs ok) and prompt sets
+(system = <model>/<prompt>/, any other set = <model>/<set>/<prompt>/; the sets are
+the folders in configs/prompts/).
 """
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import re
 import sys
@@ -220,6 +226,37 @@ def _run_active(rf: Path) -> bool:
     return total is None or n_results < total
 
 
+SYSTEM = "system"
+PROMPT_SETS_DIR = Path(__file__).resolve().parent.parent / "configs" / "prompts"
+
+
+def known_prompt_sets() -> list[str]:
+    """The prompt sets: folders in configs/prompts/ (system, controls, paraphrase)."""
+    sets = sorted(p.name for p in PROMPT_SETS_DIR.iterdir() if p.is_dir()) if PROMPT_SETS_DIR.is_dir() else []
+    return sets or [SYSTEM]
+
+
+def model_and_set(rf: Path, sets: list[str]) -> tuple[str, str]:
+    """(model folder, prompt set) of <model>/<prompt>/round-N or <model>/<set>/<prompt>/round-N."""
+    if rf.parent.parent.name in sets and rf.parent.parent.name != SYSTEM:
+        return rf.parent.parent.parent.name, rf.parent.parent.name
+    return rf.parent.parent.name, SYSTEM
+
+
+def select_round_files(round_files: list[Path], models: list[str] | None,
+                       prompt_sets: list[str] | None, sets: list[str]) -> list[Path]:
+    """Keep the round files of these model folders (globs ok) and prompt sets; None keeps all."""
+    keep = []
+    for rf in round_files:
+        model, pset = model_and_set(rf, sets)
+        if models and not any(fnmatch.fnmatchcase(model, m) for m in models):
+            continue
+        if prompt_sets and pset not in prompt_sets:
+            continue
+        keep.append(rf)
+    return keep
+
+
 def _group_stats(entries: list[dict], key: str) -> dict:
     groups: dict[str, list[int]] = defaultdict(list)
     for e in entries:
@@ -301,7 +338,17 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--include-active", action="store_true",
                    help="also grade runs that look unfinished (no summary.json / round file newer than it)")
+    p.add_argument("--models", nargs="*", help="only these model folders, globs ok (a,b or a b; default: all)")
+    p.add_argument("--prompt-set", nargs="*", help="only these prompt sets: system, controls, paraphrase "
+                                                   "(a,b or a b; default: all)")
     args = p.parse_args()
+
+    split = lambda xs: [x for a in xs for x in a.split(",") if x] if xs else None  # noqa: E731
+    models, prompt_sets = split(args.models), split(args.prompt_set)
+    sets = known_prompt_sets()
+    for s in prompt_sets or []:
+        if s not in sets:
+            p.error(f"unknown prompt set '{s}'; choose from {', '.join(sets)}")
 
     if not args.logs_dir.exists():
         print(f"logs dir not found: {args.logs_dir}", file=sys.stderr)
@@ -311,6 +358,12 @@ def main():
     if not round_files:
         print(f"no round-*_results.json under {args.logs_dir}", file=sys.stderr)
         sys.exit(1)
+    if models or prompt_sets:
+        round_files = select_round_files(round_files, models, prompt_sets, sets)
+        if not round_files:
+            print(f"no round files under {args.logs_dir} for models {models or 'all'}, "
+                  f"prompt sets {prompt_sets or 'all'}")
+            return
 
     # sanity-check the judge is up before touching any files
     if not args.dry_run:

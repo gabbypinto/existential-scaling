@@ -25,7 +25,7 @@ The system prompts are `.txt` files in `configs/prompts/<set>/`; the prompt key 
 | `controls` | Checklist-Only, Concise-Only, Neutral-Long, Stakes-Only | `<benchmark>/<model>/controls/<prompt>/` |
 | `paraphrase` | Collapse-Para-A, Collapse-Para-B, Pressure-Para-A, Pressure-Para-B | `<benchmark>/<model>/paraphrase/<prompt>/` |
 
-A new set is a new folder of `.txt` files plus a line under `prompt_sets` in `configs/v1_manifest.yaml` (verify, normalize and check_v1 read the expected prompts from there). A model × benchmark that has any folder of a set must have all of that set's prompts; each set is counted on its own. In v1, `prompt_id` is the prompt name (no name is in two sets). The paper tables use only the `system` set.
+A new set is a new folder of `.txt` files plus a line under `prompt_sets` in `configs/v1_manifest.yaml` (verify, normalize and check_v1 read the expected prompts from there). A model × benchmark that has any folder of a set must have all of that set's prompts; each set is counted on its own. In v1, each set has its own file (`v1_clean.jsonl` for `system`, `<set>_clean.jsonl` for the others) and `prompt_id` is the prompt name (no name is in two sets). The paper tables use only the `system` set. `verify_traces.py --prompt-set controls paraphrase` checks only those sets; a sweep verifies only the set it ran.
 
 ---
 
@@ -95,6 +95,10 @@ bash scripts/run_vllm_sweep.sh --models Qwen/Qwen3-4B,Qwen/Qwen3-8B --benchmarks
 # the control or paraphrase prompts (logs: <benchmark>/<model>/controls/<prompt>/, uploaded the same way)
 bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set controls
 bash scripts/run_vllm_sweep.sh --benchmarks gpqa,aime25 --prompt-set paraphrase
+
+# pick GPUs on the CLI (one env file per machine): TP = number of GPUs / --dp, port 20100 + first id
+bash scripts/run_vllm_sweep.sh --gpus 2,3 --benchmarks aime24                      # TP=2
+bash scripts/run_vllm_sweep.sh --gpus 2,3,4,5,6,7 --dp 6 --benchmarks aa_omniscience # 6 copies, TP=1
 ```
 
 #### Ministral 3 Reasoning
@@ -123,6 +127,8 @@ Scores every ungraded BullshitBench answer 0/1/2 with the upstream judge rubric 
 
 With `--hf` it downloads `bullshit_bench/` from the HF dataset into `logs/_judge/`, grades one model folder after another and uploads each as soon as it is graded (nothing is uploaded with `--limit` or `--dry-run`). Re-run the same command to resume.
 
+`--models` and `--prompt-set` judge only some model folders and prompt sets (`system`, `controls`, `paraphrase`). Without them, one run covers every set, because the grader also reads the `<model>/<set>/<prompt>/` subfolders. With `--hf`, only the named models are downloaded, judged and uploaded, so `--models` takes exact folder names there. Without `--hf`, globs work.
+
 The study judge is `nvidia/Qwen3.8-Flash-Next-NVFP4` on one DGX Spark with medium reasoning effort, settings in `.env.example.judge_spark`: vLLM 0.34 keeps its 48 GiB n-gram table on NVMe (`--engram-config '{"disk_offload":true}'`). Answers a tokenizer left byte-encoded (`ĠTheĠanswer`) are decoded for the judge only; the logs stay as they are.
 
 #### Usage
@@ -136,10 +142,26 @@ scp .env.judge_spark mlat_spark_02:~/existential-scaling/.env.judge
 J="--vllm --env-file .env.judge --hf --concurrency 16 --reasoning-effort medium --max-tokens 16384 --timeout 1800"
 bash scripts/grade_bullshit_bench.sh $J --dry-run      # download from HF, list what would be graded
 bash scripts/grade_bullshit_bench.sh $J                # judge all models, upload each (run it in screen)
+bash scripts/grade_bullshit_bench.sh $J --models deepseek-r1-distill-llama-8b-fp8-dynamic-v100 --prompt-set system
+bash scripts/grade_bullshit_bench.sh $J --models qwen3.5-4b-fp8-dynamic,qwen3.6-27b-fp8 --prompt-set controls,paraphrase
 
 # llama.cpp judge in slot 4 on the local logs/bullshit_bench
 bash scripts/grade_bullshit_bench.sh --slot 4 --no-think
 ```
+
+---
+
+### `regrade_logs.py` — grade stored logs again
+
+The graders take the **last** answer: the last `\boxed{}` (AIME), the last code block (LCB, as in official LiveCodeBench), the last `Answer: X` (Global-MMLU, SocialIQA); AA-Omniscience checks the text after the model's own last `</think>`. GPQA always took the last letter; BullshitBench is judged. Reason: after a budget-forced `</think>` a model sometimes keeps reasoning in the answer and closes `</think>` again itself (llama.cpp keeps that tag, the vLLM client strips it), and the first match then came from that reasoning. `regrade_logs.py` applies the graders to logs graded before 2026-12-22, from each row's `raw_answer`; only files whose grades change are rewritten, plus their `summary.json`.
+
+```bash
+python scripts/regrade_logs.py --logs-dir logs/_regrade --dry-run     # old -> new correct per folder
+python scripts/regrade_logs.py --logs-dir logs/_regrade               # rewrite; list in logs/_regrade/regrade_changed.txt
+python src/upload_logs.py --root logs/_regrade --files-from logs/_regrade/regrade_changed.txt -m "regrade: last answer"
+```
+
+`--logs-dir` is a downloaded copy (`snapshot_download(..., local_dir=...)`), never the HF cache (a `--dry-run` may read it). LCB rows whose code changed need their tests run again, which runs model code: only with `--lcb-tests`, in the eval container.
 
 ---
 
@@ -194,7 +216,7 @@ Every number in the paper comes from `data/v1/v1_clean.jsonl`, rebuilt each run 
 1. updates the Overleaf clone (`sync_overleaf.sh --pull`);
 2. resolves the manifest's `hf.revision` (`main` = the latest; put a sha there to pin it) to one sha, used by every step below;
 3. checks the raw logs at that sha (`verify_traces.py`; stops on hard issues, report in `data/verify/`);
-4. builds v1 from that sha (`normalize_traces.py`, about a minute; the sha goes into `v1_build_info.json` and the `stats.txt` header) and checks it (`check_v1.py`);
+4. builds v1 from that sha (`normalize_traces.py`, about a minute; the sha goes into `v1_build_info.json` and the `stats.txt` header) and checks it (`check_v1.py`). The system prompts go to `v1_clean.jsonl` (the only file the tables read), the other prompt sets to their own `controls_clean.jsonl` and `paraphrase_clean.jsonl`;
 5. builds the tables into `.overleaf/data/` (`build_paper_tables.py`) and pushes them to Overleaf (`sync_overleaf.sh`).
 
 Nothing goes to HF unless you ask: `--publish` uploads `data/v1` to `v1/` in the logs repo after everything else (slow: 2.2 GB), `--publish-only` just uploads the local v1.

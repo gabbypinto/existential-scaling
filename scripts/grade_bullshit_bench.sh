@@ -16,6 +16,11 @@
 #   bash scripts/grade_bullshit_bench.sh --vllm --env-file .env.judge --hf \
 #       --concurrency 16 --reasoning-effort medium --max-tokens 16384 --timeout 1800
 #
+#   # only some model folders and prompt sets (here: the new DeepSeek cells, system prompts)
+#   bash scripts/grade_bullshit_bench.sh --vllm --env-file .env.judge --hf \
+#       --models deepseek-r1-distill-llama-8b-fp8-dynamic-v100 --prompt-set system \
+#       --concurrency 16 --reasoning-effort medium --max-tokens 16384 --timeout 1800
+#
 # --slot       slot whose MODEL_N/PORT_N is the JUDGE (default: 4)
 # --vllm       judge = VLLM_MODEL from the env file, served by the compose `vllm` service
 #              (VLLM_IMAGE, VLLM_PORT, VLLM_GPU_MEM_UTIL, VLLM_EXTRA_ARGS, CTX_SIZE); stopped when done.
@@ -24,6 +29,9 @@
 #              model folder after another and upload each one as soon as it is graded.
 #              Re-run to resume: uploaded models come back graded and are skipped.
 # --logs-dir   directory to grade, relative to repo root (default: logs/bullshit_bench; ignored with --hf)
+# --models     only these model folders (a,b; globs ok); with --hf only these are downloaded,
+#              judged and uploaded (no globs then: exact folder names)
+# --prompt-set only these prompt sets: system, controls, paraphrase (a,b; default: all)
 # --concurrency N        judge requests in flight (default: 1; with --vllm also its max-num-seqs)
 # --reasoning-effort X   reasoning_effort for the judge chat template (Qwen3.8: low, medium, xhigh)
 # --max-tokens N         judge max_tokens, thinking included (default: 512)
@@ -49,11 +57,14 @@ HF=false
 CONCURRENCY=1
 DRY_RUN=false
 UPLOAD=true
+MODELS=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --slot)      SLOT="$2";      shift 2 ;;
     --logs-dir)  LOGS_DIR="$2";  shift 2 ;;
+    --models)    MODELS="$2"; EXTRA+=(--models "$2"); shift 2 ;;
+    --prompt-set) EXTRA+=(--prompt-set "$2"); shift 2 ;;
     --vllm)      VLLM=true;      shift ;;
     --hf)        HF=true;        shift ;;
     --concurrency)      CONCURRENCY="$2"; EXTRA+=(--concurrency "$2"); shift 2 ;;
@@ -70,6 +81,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -f "$ENV_FILE" ]] || { echo "ERROR: env file not found: $ENV_FILE"; exit 1; }
+# with --hf the model names go into the container's shell loop: plain folder names only
+if $HF && [[ -n "$MODELS" ]]; then
+  MODEL_WORDS="$(tr ',' ' ' <<< "$MODELS")"
+  for m in $MODEL_WORDS; do
+    [[ "$m" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "ERROR: with --hf, --models takes exact folder names (got '$m')"; exit 1; }
+  done
+fi
 
 # value of KEY in the env file, without inline comments or whitespace
 _env_val() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/[[:space:]]#.*$//' | tr -d '[:space:]' || true; }
@@ -160,10 +178,18 @@ GRADE="python grade_bullshit_bench.py --judge-port $PORT --judge-model $(printf 
 
 # logs/ is mounted at /app/src/logs and the working dir is /app/src, so logs/... resolves as-is.
 if $HF; then
-  RUN_CMD="python download_logs.py --root logs/_judge --benchmarks bullshit_bench || exit 1
+  if [[ -n "$MODELS" ]]; then
+    RUN_CMD="for m in $MODEL_WORDS; do python download_logs.py --root logs/_judge --benchmarks bullshit_bench --model \$m || exit 1; done
+models='$MODEL_WORDS'"
+  else
+    RUN_CMD="python download_logs.py --root logs/_judge --benchmarks bullshit_bench || exit 1
+models=\$(cd logs/_judge/bullshit_bench && ls -d */ | tr -d /)"
+  fi
+  RUN_CMD+="
 rc=0
-for d in logs/_judge/bullshit_bench/*/; do
-  m=\$(basename \"\$d\")
+for m in \$models; do
+  d=logs/_judge/bullshit_bench/\$m/
+  [ -d \"\$d\" ] || { echo \"WARNING: no bullshit_bench/\$m in the HF dataset\"; rc=1; continue; }
   echo ''; echo \"=== judging \$m ===\"
   $GRADE --logs-dir \"\$d\" || rc=1"
   $UPLOAD && RUN_CMD+="
